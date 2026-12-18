@@ -1,0 +1,504 @@
+import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { type CodeProvider, CodeProviderError } from "./codes.ts";
+import { maskPhone, type PhoneParser, usPhone } from "./phone.ts";
+import type { Item, Store } from "./store.ts";
+
+/** A person (signs in by phone), a device (paired by a signed-in person), or a test runner (API key, non-production). */
+export type PrincipalKind = "person" | "device" | "test";
+
+/** Role name → the permissions it grants. "*" grants every permission. */
+export type RoleMap = Record<string, readonly string[]>;
+
+/** Whoever is making a request. `phone` is E.164 and stays on the server: `publicPrincipal` leaves it out. */
+export interface Principal {
+  id: string;
+  kind: PrincipalKind;
+  name: string;
+  phone?: string;
+  roles: string[];
+  permissions: string[];
+}
+
+/** A team member as an owner's screen shows them. */
+export interface TeamMember {
+  id: string;
+  kind: PrincipalKind;
+  name: string;
+  /** Last four digits only. */
+  phone?: string;
+  roles: string[];
+  /** False when the viewer can't change or remove this member (themselves, an admin, or someone with more rights). */
+  editable: boolean;
+}
+
+export interface Session {
+  /** The cookie value. Only its hash is stored. */
+  id: string;
+  /** How long the cookie should live, in seconds. */
+  maxAgeS: number;
+}
+
+export interface SessionTimes {
+  /** Signed out after this many days without use. Each use restarts the count. */
+  idleDays: number;
+  /** Signed out this many days after signing in, however often it's used. Omit for no limit. */
+  maxDays?: number;
+}
+
+export interface DoormanOptions {
+  store: Store;
+  codes: CodeProvider;
+  /** True on the production stage: refuses a fixed-code provider and test API keys. */
+  production: boolean;
+  /** The app's roles. "admin" is built in (every permission) and can't be redefined or granted. */
+  roles: RoleMap;
+  /** Phone numbers that are always admins, from configuration (not the table). Remove one to revoke it. */
+  admins?: string[];
+  phone?: PhoneParser;
+  sessions?: { person?: SessionTimes; device?: SessionTimes };
+  /** Most codes texted per day, across everyone. Default 50. Fixed-code providers aren't counted. */
+  textsPerDay?: number;
+  /**
+   * Sign-in calls take at least this long (plus jitter), so a stranger's number (no text sent) answers no faster
+   * than a team member's (a call to the provider). Default 800. Set 0 in tests.
+   */
+  minSignInMs?: number;
+  /** Structured log events. Phone numbers in them are masked. Default: one JSON line on stdout. */
+  log?: (event: string, data: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+export type SignInError = "invalid_phone" | "invalid_code" | "rate_limited" | "unavailable";
+export type StartResult = { ok: true } | { ok: false; error: SignInError };
+export type CheckResult = { ok: true; session: Session; principal: Principal } | { ok: false; error: SignInError };
+export type PairingStatus =
+  | { status: "pending" }
+  | { status: "expired" }
+  | { status: "approved"; session: Session; principal: Principal };
+
+/** Thrown by team and pairing calls. `status` is the HTTP status an API should answer with. */
+export class DoormanError extends Error {
+  readonly status: 400 | 403 | 404 | 409;
+  readonly code: "invalid" | "forbidden" | "not_found" | "conflict";
+  constructor(code: DoormanError["code"], message: string) {
+    super(message);
+    this.name = "DoormanError";
+    this.code = code;
+    this.status = ({ invalid: 400, forbidden: 403, not_found: 404, conflict: 409 } as const)[code];
+  }
+}
+
+/** The permission that lets someone see and manage the team and pair devices. */
+export const TEAM_PERMISSION = "doorman.team";
+/** The built-in role of configured admins. */
+export const ADMIN_ROLE = "admin";
+
+const TEST_KEY_PREFIX = "doorman_test_";
+const PAIR_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O, 1/I/L
+const PAIR_TTL_S = 600;
+const RENEW_EVERY_MS = 3600_000; // write a session's last use at most hourly
+const DAY_S = 86400;
+const DEFAULT_SESSIONS: { person: SessionTimes; device: SessionTimes } = {
+  person: { idleDays: 30, maxDays: 365 },
+  device: { idleDays: 30 },
+};
+
+const sha = (s: string) => createHash("sha256").update(s).digest("base64url");
+const token = () => randomBytes(32).toString("base64url");
+
+const cleanName = (input: unknown): string | undefined => {
+  if (typeof input !== "string") return undefined;
+  const n = input.trim();
+  return n.length >= 1 && n.length <= 60 && ![...n].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
+    ? n
+    : undefined;
+};
+
+/** What a browser may see about the signed-in principal: no phone number. */
+export const publicPrincipal = (p: Principal) => ({
+  id: p.id,
+  kind: p.kind,
+  name: p.name,
+  roles: p.roles,
+  permissions: p.permissions,
+});
+
+export type Doorman = ReturnType<typeof createDoorman>;
+
+export function createDoorman(opts: DoormanOptions) {
+  const { store, codes } = opts;
+  const now = opts.now ?? Date.now;
+  const sec = () => Math.floor(now() / 1000);
+  const parsePhone = opts.phone ?? usPhone;
+  const log =
+    opts.log ?? ((event: string, data: Record<string, unknown>) => console.log(JSON.stringify({ event, ...data })));
+  const sessionTimes = { ...DEFAULT_SESSIONS, ...opts.sessions };
+  const textsPerDay = opts.textsPerDay ?? 50;
+  const minSignInMs = opts.minSignInMs ?? 800;
+  /** Runs `fn`, then waits until `minSignInMs` (plus up to 200 ms of jitter) has passed since the start. */
+  async function padded<T>(fn: () => Promise<T>): Promise<T> {
+    const until = performance.now() + (minSignInMs > 0 ? minSignInMs + randomInt(200) : 0);
+    try {
+      return await fn();
+    } finally {
+      const left = until - performance.now();
+      if (left > 0) await new Promise((r) => setTimeout(r, left));
+    }
+  }
+
+  if (opts.production && codes.kind === "fixed") throw new Error("doorman: a fixed-code provider can't run in production");
+  if (ADMIN_ROLE in opts.roles) throw new Error(`doorman: "${ADMIN_ROLE}" is built in and can't be redefined`);
+  const roles: RoleMap = { ...opts.roles, [ADMIN_ROLE]: ["*"] };
+  const admins = new Set(
+    (opts.admins ?? []).map((a) => {
+      const p = parsePhone(a);
+      if (!p) throw new Error("doorman: an admins entry isn't a valid phone number");
+      return p;
+    }),
+  );
+
+  // ---------- helpers ----------
+
+  const permissionsOf = (rs: string[]) => [...new Set(rs.flatMap((r) => roles[r] ?? []))].sort();
+  const holds = (perms: string[], perm: string) => perms.includes("*") || perms.includes(perm);
+  const can = (p: Principal | null | undefined, perm: string) => !!p && holds(p.permissions, perm);
+
+  function toPrincipal(i: Item): Principal {
+    const phone = typeof i.phone === "string" ? i.phone : undefined;
+    const stored = (i.roles as string[] | undefined)?.filter((r) => r in roles && r !== ADMIN_ROLE) ?? [];
+    const rs = phone && admins.has(phone) ? [ADMIN_ROLE, ...stored] : stored;
+    return { id: i.sk, kind: i.kind as PrincipalKind, name: String(i.name ?? ""), phone, roles: rs, permissions: permissionsOf(rs) };
+  }
+
+  async function loadPrincipal(id: string) {
+    const i = await store.get("PRINCIPAL", id);
+    return i ? { item: i, principal: toPrincipal(i) } : undefined;
+  }
+
+  /** Fixed-window limit: true while `key` has been used fewer than `max` times in this window. */
+  async function within(key: string, max: number, windowS: number) {
+    const w = Math.floor(sec() / windowS);
+    const n = await store.add("RATE", `${key}#${windowS}#${w}`, "n", 1, (w + 1) * windowS + 60);
+    if (n > max) {
+      log("ratelimit.hit", { key: key.replace(/\+\d+(\d{4})/, "…$1").replace(/^(\w+:ip):.*/, "$1"), max, windowS });
+      return false;
+    }
+    return true;
+  }
+
+  async function knownPhone(phone: string) {
+    return admins.has(phone) || (await store.get("PHONE", phone)) !== undefined;
+  }
+
+  async function principalForPhone(phone: string): Promise<Principal | undefined> {
+    const link = await store.get("PHONE", phone);
+    if (link) return (await loadPrincipal(String(link.principalId)))?.principal;
+    if (!admins.has(phone)) return undefined;
+    // A configured admin signing in for the first time: give them a principal to hang sessions on.
+    const id = randomUUID();
+    if (!(await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true }))) {
+      return principalForPhone(phone); // created by a concurrent sign-in
+    }
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name: "Admin", phone, roles: [], createdAt: now() });
+    return (await loadPrincipal(id))?.principal;
+  }
+
+  async function createSession(p: Principal): Promise<Session> {
+    const times = p.kind === "device" ? sessionTimes.device : sessionTimes.person;
+    const id = token();
+    const idleS = times.idleDays * DAY_S;
+    const maxAt = times.maxDays ? now() + times.maxDays * DAY_S * 1000 : undefined;
+    await store.put({ pk: "SESSION", sk: sha(id), principalId: p.id, createdAt: now(), seenAt: now(), maxAt, expires: sec() + idleS });
+    return { id, maxAgeS: idleS };
+  }
+
+  function grantable(actor: Principal, rs: unknown): string[] {
+    if (!Array.isArray(rs) || rs.length === 0 || rs.some((r) => typeof r !== "string")) {
+      throw new DoormanError("invalid", "roles must be a non-empty list");
+    }
+    for (const r of rs as string[]) {
+      if (!(r in roles) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
+      if (!roles[r].every((perm) => holds(actor.permissions, perm))) {
+        throw new DoormanError("forbidden", `you can't grant ${r}`);
+      }
+    }
+    return [...new Set(rs as string[])].sort();
+  }
+
+  /** Whether `actor` may change or remove `target`: not themselves, not an admin, nobody with rights they lack. */
+  const outranks = (actor: Principal, target: Principal) =>
+    actor.id !== target.id &&
+    !target.roles.includes(ADMIN_ROLE) &&
+    target.permissions.every((perm) => holds(actor.permissions, perm));
+
+  function requireTeam(actor: Principal | null | undefined): asserts actor is Principal {
+    if (!can(actor, TEAM_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
+  }
+
+  async function editableTarget(actor: Principal, id: string) {
+    const t = await loadPrincipal(id);
+    if (!t) throw new DoormanError("not_found", "no such member");
+    if (!outranks(actor, t.principal)) throw new DoormanError("forbidden", "you can't change this member");
+    return t;
+  }
+
+  const member = (actor: Principal, p: Principal): TeamMember => ({
+    id: p.id,
+    kind: p.kind,
+    name: p.name,
+    ...(p.phone && { phone: maskPhone(p.phone) }),
+    roles: p.roles,
+    editable: outranks(actor, p),
+  });
+
+  // ---------- sign-in by phone code ----------
+
+  /**
+   * Texts a code if the number belongs to the team. Every other number gets the same answer and no text, so a
+   * stranger costs nothing and the reply doesn't say who's on the team.
+   */
+  const startSignIn = (input: string, ip: string) => padded(() => startSignInNow(input, ip));
+  async function startSignInNow(input: string, ip: string): Promise<StartResult> {
+    const phone = parsePhone(input);
+    if (!phone) return { ok: false, error: "invalid_phone" };
+    if (
+      !(await within(`start:${phone}`, 1, 30)) ||
+      !(await within(`start:${phone}`, 5, 3600)) ||
+      !(await within(`start:ip:${ip}`, 30, 3600))
+    ) {
+      return { ok: false, error: "rate_limited" };
+    }
+    const day = `texts#${DAY_S}#${Math.floor(sec() / DAY_S)}`;
+    if (codes.kind === "real" && Number((await store.get("RATE", day))?.n ?? 0) >= textsPerDay) {
+      log("signin.text_cap", { max: textsPerDay });
+      return { ok: false, error: "unavailable" }; // the same for everyone, team or not
+    }
+    if (!(await knownPhone(phone))) {
+      log("signin.unknown", { phone: maskPhone(phone) });
+      return { ok: true };
+    }
+    if (codes.kind === "real") await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S);
+    try {
+      await codes.send(phone);
+    } catch (e) {
+      if (!(e instanceof CodeProviderError)) throw e;
+      log("signin.send_failed", { phone: maskPhone(phone), reason: e.reason, detail: e.message });
+      return { ok: false, error: e.reason };
+    }
+    log("signin.code_sent", { phone: maskPhone(phone) });
+    return { ok: true };
+  }
+
+  const checkSignIn = (input: string, code: string, ip: string) => padded(() => checkSignInNow(input, code, ip));
+  async function checkSignInNow(input: string, code: string, ip: string): Promise<CheckResult> {
+    const phone = parsePhone(input);
+    if (!phone) return { ok: false, error: "invalid_code" };
+    if (!(await within(`check:${phone}`, 10, 900)) || !(await within(`check:ip:${ip}`, 60, 3600))) {
+      return { ok: false, error: "rate_limited" };
+    }
+    if (typeof code !== "string" || !/^\d{4,10}$/.test(code.trim())) return { ok: false, error: "invalid_code" };
+    if (!(await knownPhone(phone))) return { ok: false, error: "invalid_code" }; // nothing was sent
+    let ok: boolean;
+    try {
+      ok = await codes.check(phone, code.trim());
+    } catch (e) {
+      if (!(e instanceof CodeProviderError)) throw e;
+      log("signin.check_failed", { phone: maskPhone(phone), reason: e.reason, detail: e.message });
+      return { ok: false, error: e.reason };
+    }
+    if (!ok) {
+      log("signin.failed", { phone: maskPhone(phone) });
+      return { ok: false, error: "invalid_code" };
+    }
+    const principal = await principalForPhone(phone);
+    if (!principal) return { ok: false, error: "invalid_code" }; // removed between sending and checking
+    log("signin.ok", { principal: principal.id, phone: maskPhone(phone) });
+    return { ok: true, session: await createSession(principal), principal };
+  }
+
+  // ---------- sessions ----------
+
+  /**
+   * The principal behind a session cookie, with their current roles, or null. Each use restarts the idle timer;
+   * `renewed` is set when the cookie should be sent again with a fresh max age.
+   */
+  async function session(id: string | undefined): Promise<{ principal: Principal; renewed?: Session } | null> {
+    if (!id || id.length > 100) return null;
+    const s = await store.get("SESSION", sha(id));
+    if (!s) return null;
+    const maxAt = typeof s.maxAt === "number" ? s.maxAt : undefined;
+    if (maxAt !== undefined && now() >= maxAt) return null;
+    const p = await loadPrincipal(String(s.principalId));
+    if (!p) return null; // removed: every session ends at once
+    const signedOutAt = p.item.signedOutAt;
+    if (typeof signedOutAt === "number" && Number(s.createdAt) <= signedOutAt) return null;
+    if (now() - Number(s.seenAt) < RENEW_EVERY_MS) return { principal: p.principal };
+    const times = p.principal.kind === "device" ? sessionTimes.device : sessionTimes.person;
+    let idleS = times.idleDays * DAY_S;
+    if (maxAt !== undefined) idleS = Math.min(idleS, Math.floor((maxAt - now()) / 1000));
+    await store.update("SESSION", sha(id), { seenAt: now(), expires: sec() + idleS });
+    return { principal: p.principal, renewed: { id, maxAgeS: idleS } };
+  }
+
+  async function signOut(id: string | undefined) {
+    if (id && id.length <= 100) await store.delete("SESSION", sha(id));
+  }
+
+  // ---------- test principals (non-production only) ----------
+
+  /**
+   * Creates a test principal and returns its API key, the only time the key is shown. Not on production. Revoke it
+   * by removing the principal from the team.
+   */
+  async function createTestPrincipal(input: { name: string; roles: string[] }) {
+    if (opts.production) throw new DoormanError("forbidden", "test principals can't exist in production");
+    const name = cleanName(input.name);
+    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    for (const r of input.roles) {
+      if (!(r in roles) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
+    }
+    const id = randomUUID();
+    const key = TEST_KEY_PREFIX + token();
+    await store.put({ pk: "KEY", sk: sha(key), principalId: id, createdAt: now() });
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "test", name, roles: [...new Set(input.roles)].sort(), keyHash: sha(key), createdAt: now() });
+    log("team.test_created", { principal: id });
+    return { principal: (await loadPrincipal(id))?.principal as Principal, key };
+  }
+
+  /** The test principal behind an API key, or null. Always null in production. */
+  async function apiKey(key: string | undefined): Promise<Principal | null> {
+    if (opts.production || !key?.startsWith(TEST_KEY_PREFIX) || key.length > 100) return null;
+    const k = await store.get("KEY", sha(key));
+    if (!k) return null;
+    return (await loadPrincipal(String(k.principalId)))?.principal ?? null;
+  }
+
+  // ---------- team ----------
+
+  async function listTeam(actor: Principal | null | undefined): Promise<TeamMember[]> {
+    requireTeam(actor);
+    const items = await store.query("PRINCIPAL");
+    return items.map((i) => member(actor, toPrincipal(i))).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async function addPerson(actor: Principal | null | undefined, input: { phone: string; name: string; roles: string[] }) {
+    requireTeam(actor);
+    const phone = parsePhone(input.phone);
+    if (!phone) throw new DoormanError("invalid", "not a valid phone number");
+    const name = cleanName(input.name);
+    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const rs = grantable(actor, input.roles);
+    if (admins.has(phone)) throw new DoormanError("conflict", "that number is already on the team");
+    const id = randomUUID();
+    if (!(await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true }))) {
+      throw new DoormanError("conflict", "that number is already on the team");
+    }
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name, phone, roles: rs, createdAt: now(), createdBy: actor.id });
+    log("team.added", { by: actor.id, principal: id, roles: rs });
+    return member(actor, (await loadPrincipal(id))?.principal as Principal);
+  }
+
+  async function updateMember(actor: Principal | null | undefined, id: string, input: { name?: string; roles?: string[] }) {
+    requireTeam(actor);
+    await editableTarget(actor, id);
+    const fields: Record<string, unknown> = {};
+    if (input.name !== undefined) {
+      const name = cleanName(input.name);
+      if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+      fields.name = name;
+    }
+    if (input.roles !== undefined) fields.roles = grantable(actor, input.roles);
+    if (!(await store.update("PRINCIPAL", id, fields))) throw new DoormanError("not_found", "no such member");
+    log("team.changed", { by: actor.id, principal: id, ...(fields.roles !== undefined && { roles: fields.roles }) });
+    return member(actor, (await loadPrincipal(id))?.principal as Principal);
+  }
+
+  /** Removes a member. Their sessions and API key stop working at once. */
+  async function removeMember(actor: Principal | null | undefined, id: string) {
+    requireTeam(actor);
+    const { item, principal } = await editableTarget(actor, id);
+    await store.delete("PRINCIPAL", id);
+    if (principal.phone) await store.delete("PHONE", principal.phone);
+    if (typeof item.keyHash === "string") await store.delete("KEY", item.keyHash);
+    log("team.removed", { by: actor.id, principal: id });
+  }
+
+  /** Ends every session a member has (theirs to do for themselves, or a manager's for them). */
+  async function signOutEverywhere(actor: Principal | null | undefined, id: string) {
+    if (!actor) throw new DoormanError("forbidden", "not allowed");
+    if (actor.id !== id) {
+      requireTeam(actor);
+      await editableTarget(actor, id);
+    }
+    if (!(await store.update("PRINCIPAL", id, { signedOutAt: now() }))) throw new DoormanError("not_found", "no such member");
+    log("team.signed_out", { by: actor.id, principal: id });
+  }
+
+  // ---------- device pairing ----------
+  // The device asks for a code and shows it; a signed-in team manager enters it and picks the device's name and
+  // roles; the device, polling with its private token, then gets its own long-lived session.
+
+  async function startPairing(ip: string) {
+    if (!(await within(`pair:ip:${ip}`, 10, 3600))) throw new DoormanError("forbidden", "too many pairing codes");
+    const secret = token();
+    for (;;) {
+      const code = Array.from({ length: 8 }, () => PAIR_ALPHABET[randomInt(PAIR_ALPHABET.length)]).join("");
+      const item = { pk: "PAIR", sk: code, tokenHash: sha(secret), expires: sec() + PAIR_TTL_S };
+      if (await store.put(item, { ifAbsent: true })) {
+        return { code: `${code.slice(0, 4)}-${code.slice(4)}`, token: secret, expiresInS: PAIR_TTL_S };
+      }
+    }
+  }
+
+  const pairKey = (code: string) => code.replace(/[\s-]/g, "").toUpperCase();
+
+  async function approvePairing(actor: Principal | null | undefined, code: string, input: { name: string; roles: string[] }) {
+    requireTeam(actor);
+    const name = cleanName(input.name);
+    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const rs = grantable(actor, input.roles);
+    const key = pairKey(String(code));
+    const pending = await store.get("PAIR", key);
+    if (!pending || pending.principalId) throw new DoormanError("not_found", "that code has expired");
+    const id = randomUUID();
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id });
+    if (!(await store.update("PAIR", key, { principalId: id }))) {
+      await store.delete("PRINCIPAL", id);
+      throw new DoormanError("not_found", "that code has expired");
+    }
+    log("team.device_paired", { by: actor.id, principal: id, roles: rs });
+    return member(actor, (await loadPrincipal(id))?.principal as Principal);
+  }
+
+  async function pairingStatus(code: string, secret: string): Promise<PairingStatus> {
+    const key = pairKey(String(code));
+    const pending = await store.get("PAIR", key);
+    if (!pending || typeof secret !== "string" || pending.tokenHash !== sha(secret)) return { status: "expired" };
+    if (!pending.principalId) return { status: "pending" };
+    await store.delete("PAIR", key); // one session per approval
+    const p = await loadPrincipal(String(pending.principalId));
+    if (!p) return { status: "expired" };
+    return { status: "approved", session: await createSession(p.principal), principal: p.principal };
+  }
+
+  return {
+    can,
+    startSignIn,
+    checkSignIn,
+    session,
+    signOut,
+    apiKey,
+    createTestPrincipal,
+    listTeam,
+    addPerson,
+    updateMember,
+    removeMember,
+    signOutEverywhere,
+    startPairing,
+    approvePairing,
+    pairingStatus,
+    /** The roles an app declared, plus "admin". */
+    roles: Object.freeze({ ...roles }),
+    production: opts.production,
+  };
+}
