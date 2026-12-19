@@ -11,7 +11,7 @@ shared service.
 - **Team management in your own screens.** Owners add, edit and remove people, pair devices and sign people out
   everywhere through a small API. doorman draws no UI: you get React hooks and build the screens to match your app.
 - **Devices.** A shared tablet pairs from a signed-in manager's phone and stays signed in while it's in use.
-- **Test principals.** Revocable API keys for test runners, refused on production.
+- **Test principals.** Revocable API keys for test runners, available only when you turn test sign-in on.
 - **Your data stays in your app.** One DynamoDB table per app, in the app's own AWS account. There's no central
   server, so one app's outage or departure doesn't affect another.
 
@@ -51,36 +51,33 @@ const twilioKeySid = new sst.Secret("TwilioApiKeySid");
 const twilioKeySecret = new sst.Secret("TwilioApiKeySecret");
 const twilioService = new sst.Secret("TwilioVerifyServiceSid");
 const admins = new sst.Secret("DoormanAdmins"); // comma-separated phone numbers
+const originSecret = new sst.Secret("OriginVerify"); // a random value your CloudFront distribution sends
 
 new sst.aws.Function("Api", {
   handler: "api/lambda.handler",
-  link: [auth, twilioKeySid, twilioKeySecret, twilioService, admins],
+  link: [auth, twilioKeySid, twilioKeySecret, twilioService, admins, originSecret],
 });
 ```
 
-Set the secrets per stage with `sst secret set <Name> --stage <stage>` (they're only needed where real texts go out).
+Serve the API through CloudFront, and have the distribution add the `OriginVerify` value as a custom origin header
+(here `x-origin-verify`). Set the secrets per stage with `sst secret set <Name> --stage <stage>`.
 
 **2. The API** (Hono):
 
 ```ts
 import { Hono } from "hono";
 import { Resource } from "sst";
-import { createDoorman, fixedCode, twilioVerify } from "doorman";
+import { createDoorman, twilioVerify } from "doorman";
 import { DynamoStore } from "doorman/dynamo";
-import { type DoormanEnv, doormanHono } from "doorman/hono";
-
-const production = process.env.STAGE === "production";
+import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "doorman/hono";
 
 const doorman = createDoorman({
   store: new DynamoStore(Resource.Doorman.name),
-  production,
-  codes: production
-    ? twilioVerify({
-        apiKeySid: Resource.TwilioApiKeySid.value,
-        apiKeySecret: Resource.TwilioApiKeySecret.value,
-        serviceSid: Resource.TwilioVerifyServiceSid.value,
-      })
-    : fixedCode(), // every non-production stage: code 123456, nothing sent
+  codes: twilioVerify({
+    apiKeySid: Resource.TwilioApiKeySid.value,
+    apiKeySecret: Resource.TwilioApiKeySecret.value,
+    serviceSid: Resource.TwilioVerifyServiceSid.value,
+  }),
   roles: {
     owner: ["doorman.team", "menu.edit", "orders.refund"],
     staff: ["menu.edit"],
@@ -89,7 +86,10 @@ const doorman = createDoorman({
   admins: (Resource.DoormanAdmins.value ?? "").split(",").filter(Boolean),
 });
 
-const auth = doormanHono(doorman, { origin: "https://app.example.com", devOrigins: ["http://localhost:5173"] });
+const auth = doormanHono(doorman, {
+  origin: "https://app.example.com",
+  ip: cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: Resource.OriginVerify.value } }),
+});
 
 const app = new Hono<DoormanEnv>();
 app.route("/api/auth", auth.routes);
@@ -118,7 +118,7 @@ function App() {
 function SignIn({ onSignedIn }) {
   const s = useSignIn(client, onSignedIn);
   // Render a phone form that calls s.start(phone) on submit, then a code form that calls s.check(code) on submit.
-  // s.error is "invalid_phone", "invalid_code", "rate_limited", "unavailable" or "network".
+  // s.error is "invalid_phone", "invalid_code", "rate_limited", "unavailable", "bad_request" or "network".
 }
 ```
 
@@ -142,9 +142,9 @@ approve-pairing calls.
 | People | 30 days without use, or 1 year after signing in | Each use restarts the 30 days |
 | Devices | 30 days without use | No yearly limit: a tablet used weekly stays signed in |
 
-Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOnly`, `Secure`, `SameSite=Lax`
-cookie; only a hash is stored. Every request reads the principal's current roles. Removing a member, or **sign out
-everywhere**, ends their sessions immediately.
+Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOnly`, `Secure`, `SameSite=Lax`,
+`__Host-` cookie; only a hash is stored. Every request reads the principal's current roles. Removing a member, or
+**sign out everywhere**, ends their sessions immediately.
 
 ## Device pairing
 
@@ -155,30 +155,41 @@ everywhere**, ends their sessions immediately.
 3. The device polls `GET /pair/:code`. Once approved, it gets its own session. The code works once, and only with
    the device's token.
 
-## Non-production and tests
+## Local development and tests
 
-- `fixedCode()` accepts `123456` for every number on the team and sends nothing. `createDoorman` refuses it when
-  `production` is true.
-- `createTestPrincipal({ name, roles })` returns an API key (`doorman_test_…`) once. Send it as
-  `Authorization: Bearer <key>`. Keys are stored hashed, are revoked by removing the principal, and never work in
-  production, even if one is copied into a production table.
+Test sign-in is off unless you turn it on with `testSignIn: true`. Turn it on only where nobody else can reach the
+app, such as your own development stage, deciding from an explicit list so an unknown stage stays off:
 
-## Limits and abuse controls
+```ts
+const testSignIn = Resource.App.stage === "dev";
 
-- Per IP: 30 code requests and 60 code checks per hour.
-- Per number *and* IP: one code per 30 seconds and 5 per hour; 10 checks per 15 minutes. Someone who knows a
-  member's number can't use up that member's limits from their own address. Each number also has a ceiling of 20
-  codes a day across all addresses, to bound cost.
-- The IP address comes from CloudFront's `CloudFront-Viewer-Address` header. Without CloudFront in front, pass
-  `ip` to `doormanHono` (from a header only your proxy can set). Otherwise every caller shares one address and the
-  per-IP limits act as global ones. The client-controlled `X-Forwarded-For` is never used by default.
-- A daily cap on texts (`textsPerDay`, default 50), enforced atomically. A failed send doesn't count. Twilio's own
-  rate limits and Fraud Guard apply on top; wrong guesses also count toward Twilio's attempts on that code. Restrict
-  your Verify service to the countries you serve.
-- Sign-in calls take a minimum time (`minSignInMs`, default 800 ms plus jitter), so a stranger's number doesn't
-  answer faster than a team member's.
-- Logs are structured JSON events (`signin.code_sent`, `signin.failed`, `team.changed`, …) with phone numbers masked
-  to the last four digits.
+createDoorman({
+  // ...
+  testSignIn,
+  codes: testSignIn ? fixedCode(Resource.DevSignInCode.value) : twilioVerify({ /* ... */ }),
+});
+```
+
+With `testSignIn`:
+
+- `fixedCode(code)` accepts your chosen code (6–10 digits) for every number on the team and sends nothing.
+- `createTestPrincipal({ name, roles })` returns an API key (`doorman_test_…`) once, for test runners. Send it as
+  `Authorization: Bearer <key>`. Keys are stored hashed and revoked by removing the principal.
+- `doormanHono` accepts `devOrigins` (e.g. `http://localhost:5173`) and `secureCookie: false` for plain http.
+
+Without it, all of these are refused.
+
+## Deployment requirements
+
+- **A trusted client address.** `doormanHono` needs an `ip` function that reads an address your infrastructure sets
+  and clients can't. With CloudFront, use `cloudFrontViewerIp` with an origin secret, as in the Quickstart. Requests
+  without a trusted address are refused.
+- **Your own origin.** Pass the app's public origin as `origin`; state-changing requests from other origins are refused.
+- **Twilio protections.** Turn on Fraud Guard and limit Geo Permissions to the countries you serve.
+
+Sign-in is rate limited per address and per number, texting has daily ceilings (`limits`), and sign-in answers are
+the same, and take the same time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
+`signin.failed`, `team.changed`, …) with phone numbers masked.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 

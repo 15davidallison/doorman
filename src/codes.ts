@@ -1,32 +1,33 @@
 // Who makes, sends and checks sign-in codes. doorman never sees a real code: the provider does.
 
 export interface CodeProvider {
-  /** "fixed" providers are refused on production stages. */
+  /** "fixed" providers need `testSignIn: true`. */
   readonly kind: "fixed" | "real";
-  /** Sends a code to `phone` (E.164). Throws CodeProviderError when it can't. */
-  send(phone: string): Promise<void>;
-  /** True when `code` is the current code for `phone`. */
-  check(phone: string, code: string): Promise<boolean>;
+  /** Sends a code to `phone` (E.164). Throws CodeProviderError when it can't. Stops when `signal` aborts. */
+  send(phone: string, signal?: AbortSignal): Promise<void>;
+  /** True when `code` is the current code for `phone`. Stops when `signal` aborts. */
+  check(phone: string, code: string, signal?: AbortSignal): Promise<boolean>;
 }
 
 export class CodeProviderError extends Error {
   /** "rate_limited": the provider refused because of its own limits. "unavailable": anything else. */
   readonly reason: "rate_limited" | "unavailable";
-  constructor(reason: "rate_limited" | "unavailable", message: string) {
+  /** True when the provider answered with a refusal, so nothing was sent. False when that's unknown (no answer). */
+  readonly notSent: boolean;
+  constructor(reason: "rate_limited" | "unavailable", message: string, notSent = false) {
     super(message);
     this.name = "CodeProviderError";
     this.reason = reason;
+    this.notSent = notSent;
   }
 }
 
-/** The code `fixedCode()` accepts unless told otherwise. */
-export const FIXED_CODE = "123456";
-
 /**
- * For non-production stages: sends nothing, and accepts one fixed code for every number. doorman refuses it when the
- * stage is production.
+ * For local development and tests: sends nothing, and accepts `code` (6–10 digits) for every number on the team.
+ * doorman accepts it only with `testSignIn: true`.
  */
-export function fixedCode(code: string = FIXED_CODE): CodeProvider {
+export function fixedCode(code: string): CodeProvider {
+  if (typeof code !== "string" || !/^\d{6,10}$/.test(code)) throw new Error("fixedCode: the code must be 6-10 digits");
   return {
     kind: "fixed",
     async send() {},
@@ -55,36 +56,36 @@ export function twilioVerify(opts: TwilioVerifyOptions): CodeProvider {
   const base = `https://verify.twilio.com/v2/Services/${encodeURIComponent(opts.serviceSid)}`;
   const auth = `Basic ${Buffer.from(`${opts.apiKeySid}:${opts.apiKeySecret}`).toString("base64")}`;
 
-  const post = (path: string, form: Record<string, string>) =>
+  const post = (path: string, form: Record<string, string>, signal?: AbortSignal) =>
     http(`${base}/${path}`, {
       method: "POST",
       headers: { authorization: auth, "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams(form),
-      signal: AbortSignal.timeout(8000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
     });
 
   const fail = async (r: Response, what: string): Promise<never> => {
     // Twilio's error body carries a numeric code and a message; never the code or anything secret.
     const body = (await r.json().catch(() => ({}))) as { code?: number; message?: string };
     const detail = `${what}: HTTP ${r.status}${body.code ? ` (Twilio ${body.code})` : ""}`;
-    throw new CodeProviderError(r.status === 429 ? "rate_limited" : "unavailable", detail);
+    throw new CodeProviderError(r.status === 429 ? "rate_limited" : "unavailable", detail, true);
   };
 
   return {
     kind: "real",
-    async send(phone) {
+    async send(phone, signal) {
       let r: Response;
       try {
-        r = await post("Verifications", { To: phone, Channel: "sms" });
+        r = await post("Verifications", { To: phone, Channel: "sms" }, signal);
       } catch (e) {
         throw new CodeProviderError("unavailable", `send: ${(e as Error).name}`);
       }
       if (!r.ok) await fail(r, "send");
     },
-    async check(phone, code) {
+    async check(phone, code, signal) {
       let r: Response;
       try {
-        r = await post("VerificationCheck", { To: phone, Code: code });
+        r = await post("VerificationCheck", { To: phone, Code: code }, signal);
       } catch (e) {
         throw new CodeProviderError("unavailable", `check: ${(e as Error).name}`);
       }

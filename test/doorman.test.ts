@@ -14,12 +14,12 @@ async function withOwnerAndStaff() {
 }
 
 describe("configuration", () => {
-  test("refuses a fixed-code provider in production", () => {
-    assert.throws(() => createDoorman({ store: new MemoryStore(), codes: fixedCode(), production: true, roles: {} }), /fixed-code/);
+  test("refuses a fixed-code provider without testSignIn", () => {
+    assert.throws(() => createDoorman({ store: new MemoryStore(), codes: fixedCode("123456"), roles: {} }), /fixed-code/);
   });
   test("admin is built in and can't be redefined", () => {
     assert.throws(
-      () => createDoorman({ store: new MemoryStore(), codes: recordingProvider(), production: true, roles: { admin: [] } }),
+      () => createDoorman({ store: new MemoryStore(), codes: recordingProvider(), roles: { admin: [] } }),
       /built in/,
     );
   });
@@ -80,7 +80,7 @@ describe("sign-in", () => {
 
   test("stops texting at the daily cap, with the same answer for everyone", async () => {
     const codes = recordingProvider();
-    const { d, tick } = setup({ codes, textsPerDay: 1 });
+    const { d, tick } = setup({ codes, limits: { textsPerDay: 1 } });
     assert.ok((await d.startSignIn(ADMIN, IP)).ok);
     tick(31_000);
     assert.deepEqual(await d.startSignIn(ADMIN, IP), { ok: false, error: "unavailable" });
@@ -159,8 +159,8 @@ describe("team", () => {
     await assert.rejects(t.d.addPerson(owner, { phone: STRANGER, name: "X", roles: ["admin"] }), { code: "invalid" });
     const d2 = createDoorman({
       store: t.store,
-      codes: fixedCode(),
-      production: false,
+      codes: fixedCode("123456"),
+      testSignIn: true,
       roles: { ...ROLES, auditor: ["audit.read"] },
       admins: [ADMIN],
       now: () => t.clock.now,
@@ -280,12 +280,12 @@ describe("test principals", () => {
     assert.equal(await t.d.apiKey(key), null);
   });
 
-  test("don't exist in production", async () => {
+  test("don't exist without testSignIn", async () => {
     const store = new MemoryStore();
-    const d = createDoorman({ store, codes: recordingProvider(), production: true, roles: ROLES });
+    const d = createDoorman({ store, codes: recordingProvider(), roles: ROLES });
     await assert.rejects(d.createTestPrincipal({ name: "CI", roles: ["staff"] }), { code: "forbidden" });
     // even a key planted in the table is ignored
-    const dev = createDoorman({ store, codes: fixedCode(), production: false, roles: ROLES });
+    const dev = createDoorman({ store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES });
     const { key } = await dev.createTestPrincipal({ name: "CI", roles: ["staff"] });
     assert.equal(await d.apiKey(key), null);
   });

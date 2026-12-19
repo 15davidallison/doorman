@@ -1,7 +1,7 @@
 // Server-side entry point. Framework adapters, storage and browser code have their own entry points
 // (doorman/hono, doorman/dynamo, doorman/client, doorman/react) so an app only loads what it uses.
 
-export { CodeProviderError, type CodeProvider, FIXED_CODE, fixedCode, twilioVerify, type TwilioVerifyOptions } from "./codes.ts";
+export { CodeProviderError, type CodeProvider, fixedCode, twilioVerify, type TwilioVerifyOptions } from "./codes.ts";
 export {
   ADMIN_ROLE,
   type CheckResult,

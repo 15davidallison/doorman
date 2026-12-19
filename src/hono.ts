@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { type Doorman, DoormanError, type Principal, publicPrincipal, type Session } from "./doorman.ts";
@@ -7,33 +8,45 @@ export type DoormanEnv = { Variables: { principal: Principal | null } };
 export interface DoormanHonoOptions {
   /** The app's public origin, e.g. "https://app.example.com". State-changing requests from anywhere else are refused. */
   origin: string;
-  /** Extra origins allowed outside production only, e.g. "http://localhost:5173" for local development. */
+  /** Extra allowed origins, e.g. "http://localhost:5173". Only with `testSignIn`. */
   devOrigins?: string[];
-  /** Session cookie name. Default "doorman_session". */
-  cookieName?: string;
-  /** Set false only for local development over plain http. Always true in production. */
+  /** Set false only for local development over plain http. Only with `testSignIn`. */
   secureCookie?: boolean;
   /**
-   * The caller's IP address, for rate limits. Default: from CloudFront-Viewer-Address, which CloudFront sets from the
-   * connection itself. Without CloudFront in front, supply your own (from a header only your proxy can set):
-   * otherwise every caller shares one "unknown" address, so the per-IP limits act as one global limit. The client
-   * controls X-Forwarded-For's first entry, so it's never used by default.
+   * The caller's IP address, for rate limits, from a source the client can't forge: see `cloudFrontViewerIp`.
+   * Requests for which it returns undefined are refused.
    */
-  ip?: (c: Context) => string;
+  ip: (c: Context) => string | undefined;
 }
 
-const viewerAddress = (h: string | undefined) => h?.slice(0, h.lastIndexOf(":")) || undefined;
-
-const defaultIp = (c: Context) => viewerAddress(c.req.header("cloudfront-viewer-address")) ?? "unknown";
+/**
+ * The caller's address from CloudFront-Viewer-Address, which CloudFront sets from the connection. Trust it only for
+ * requests that came through your distribution: pass `originSecret`, a custom origin header your distribution adds
+ * and clients can't know, unless the function can't be reached any other way.
+ */
+export function cloudFrontViewerIp(opts: { originSecret?: { header: string; value: string } } = {}) {
+  const expected = opts.originSecret && Buffer.from(opts.originSecret.value);
+  return (c: Context): string | undefined => {
+    if (opts.originSecret && expected) {
+      const got = Buffer.from(c.req.header(opts.originSecret.header) ?? "");
+      if (got.length !== expected.length || !timingSafeEqual(got, expected)) return undefined;
+    }
+    const h = c.req.header("cloudfront-viewer-address");
+    return h?.slice(0, h.lastIndexOf(":")) || undefined;
+  };
+}
 
 const STATUS = { invalid_phone: 400, invalid_code: 400, rate_limited: 429, unavailable: 503 } as const;
 
 export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
-  const cookie = opts.cookieName ?? "doorman_session";
-  const pairCookie = `${cookie}_pair`;
-  const secure = d.production || opts.secureCookie !== false;
-  const ip = opts.ip ?? defaultIp;
-  const origins = new Set([opts.origin, ...(d.production ? [] : (opts.devOrigins ?? []))]);
+  if (typeof opts.ip !== "function") throw new Error("doormanHono: an ip function is required");
+  const secure = !d.testSignIn || opts.secureCookie !== false;
+  // __Host- cookies can't be set by other subdomains; browsers accept the prefix only on Secure cookies.
+  const cookie = secure ? "__Host-doorman_session" : "doorman_session";
+  const pairCookie = secure ? "__Host-doorman_pair" : "doorman_pair";
+  const origins = new Set([opts.origin, ...(d.testSignIn ? (opts.devOrigins ?? []) : [])]);
+  const ip = (c: Context) => opts.ip(c);
+  const noIp = (c: Context) => c.json({ error: "bad_request" }, 400);
 
   const setSession = (c: Context, s: Session) =>
     setCookie(c, cookie, s.id, { httpOnly: true, secure, sameSite: "Lax", path: "/", maxAge: s.maxAgeS });
@@ -47,7 +60,7 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   };
 
   /**
-   * Sets `c.var.principal` from the session cookie (renewing it when due) or, outside production, a test API key in
+   * Sets `c.var.principal` from the session cookie (renewing it when due) or, with `testSignIn`, a test API key in
    * `Authorization: Bearer`. Null when signed out. Roles are read fresh on every request.
    */
   const authenticate: MiddlewareHandler<DoormanEnv> = async (c, next) => {
@@ -96,13 +109,17 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   });
 
   routes.post("/start", async (c) => {
-    const r = await d.startSignIn(str((await body(c)).phone), ip(c));
+    const addr = ip(c);
+    if (!addr) return noIp(c);
+    const r = await d.startSignIn(str((await body(c)).phone), addr);
     return r.ok ? c.json({ ok: true }) : c.json({ error: r.error }, STATUS[r.error]);
   });
 
   routes.post("/check", async (c) => {
+    const addr = ip(c);
+    if (!addr) return noIp(c);
     const b = await body(c);
-    const r = await d.checkSignIn(str(b.phone), str(b.code), ip(c));
+    const r = await d.checkSignIn(str(b.phone), str(b.code), addr);
     if (!r.ok) return c.json({ error: r.error }, STATUS[r.error]);
     setSession(c, r.session);
     return c.json({ principal: publicPrincipal(r.principal) });
@@ -140,7 +157,9 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
 
   // Device side: get a code to show, then poll until a manager approves it.
   routes.post("/pair", async (c) => {
-    const p = await d.startPairing(ip(c));
+    const addr = ip(c);
+    if (!addr) return noIp(c);
+    const p = await d.startPairing(addr);
     setCookie(c, pairCookie, p.token, { httpOnly: true, secure, sameSite: "Lax", path: "/", maxAge: p.expiresInS });
     return c.json({ code: p.code, expiresInS: p.expiresInS });
   });

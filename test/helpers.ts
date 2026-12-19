@@ -21,8 +21,8 @@ export function setup(over: Partial<DoormanOptions> = {}) {
   const events: { event: string; data: Record<string, unknown> }[] = [];
   const d = createDoorman({
     store,
-    codes: fixedCode(),
-    production: false,
+    codes: fixedCode("123456"),
+    testSignIn: true,
     roles: ROLES,
     admins: [ADMIN],
     log: (event, data) => events.push({ event, data }),

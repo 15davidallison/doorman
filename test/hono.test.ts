@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Hono } from "hono";
-import { type DoormanEnv, doormanHono } from "../src/hono.ts";
+import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "../src/hono.ts";
 import { ADMIN, OWNER, STAFF, setup } from "./helpers.ts";
 
 const ORIGIN = "https://app.example.com";
 
 function app() {
   const t = setup();
-  const auth = doormanHono(t.d, { origin: ORIGIN, devOrigins: ["http://localhost:5173"] });
+  const auth = doormanHono(t.d, { origin: ORIGIN, devOrigins: ["http://localhost:5173"], ip: cloudFrontViewerIp() });
   const a = new Hono<DoormanEnv>();
   a.route("/api/auth", auth.routes);
   a.use("/api/*", auth.authenticate);
@@ -53,7 +53,7 @@ describe("hono routes", () => {
     assert.equal(r.status, 200);
     assert.deepEqual((r.body.principal as { roles: string[] }).roles, ["admin"]);
     assert.ok(!JSON.stringify(r.body).includes("5550100"), "no phone number in the response");
-    const sc = r.setCookie.find((c) => c.startsWith("doorman_session="));
+    const sc = r.setCookie.find((c) => c.startsWith("__Host-doorman_session="));
     assert.match(sc ?? "", /HttpOnly/);
     assert.match(sc ?? "", /Secure/);
     assert.match(sc ?? "", /SameSite=Lax/);
@@ -102,14 +102,14 @@ describe("hono routes", () => {
   test("a device pairs through the routes", async () => {
     const a = app();
     await a.signIn(ADMIN);
-    const manager = a.cookies().doorman_session;
+    const manager = a.cookies()["__Host-doorman_session"];
     a.reset();
     const p = await a.call("POST", "/api/auth/pair");
     const code = String(p.body.code);
     assert.equal((await a.call("GET", `/api/auth/pair/${code}`)).body.status, "pending");
     const device = { ...a.cookies() };
     a.reset();
-    a.cookies().doorman_session = manager;
+    a.cookies()["__Host-doorman_session"] = manager;
     assert.equal((await a.call("POST", `/api/auth/pair/${code}/approve`, { name: "Tablet", roles: ["tablet"] })).status, 201);
     a.reset();
     Object.assign(a.cookies(), device);
@@ -119,21 +119,53 @@ describe("hono routes", () => {
     assert.equal((await a.call("POST", "/api/hot")).status, 200);
   });
 
-  test("a test API key works as a bearer token outside production", async () => {
+  test("a test API key works as a bearer token with testSignIn", async () => {
     const a = app();
     const { key } = await a.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
     assert.equal((await a.call("POST", "/api/hot", undefined, { authorization: `Bearer ${key}` })).status, 200);
     assert.equal((await a.call("POST", "/api/hot", undefined, { authorization: "Bearer doorman_test_x" })).status, 401);
   });
 
-  test("without CloudFront, a client-set X-Forwarded-For doesn't dodge the per-IP limit", async () => {
+  test("sign-in calls without a trusted address are refused", async () => {
     const a = app();
-    let last = 0;
-    for (let i = 0; i < 31; i++) {
-      const phone = `+120255501${String(i).padStart(2, "0")}`;
-      const r = await a.call("POST", "/api/auth/start", { phone }, { "cloudfront-viewer-address": "", "x-forwarded-for": `203.0.113.${i}` });
-      last = r.status;
-    }
-    assert.equal(last, 429);
+    const r = await a.call("POST", "/api/auth/start", { phone: ADMIN }, { "cloudfront-viewer-address": "", "x-forwarded-for": "203.0.113.9" });
+    assert.equal(r.status, 400);
   });
+
+  test("an ip function is required", () => {
+    const t = setup();
+    assert.throws(() => doormanHono(t.d, { origin: ORIGIN } as never), /ip function/);
+  });
+});
+
+describe("cloudFrontViewerIp", () => {
+  const req = (headers: Record<string, string>) =>
+    ({ req: { header: (n: string) => headers[n.toLowerCase()] } }) as never;
+  test("reads the viewer address, IPv4 and IPv6", () => {
+    const ip = cloudFrontViewerIp();
+    assert.equal(ip(req({ "cloudfront-viewer-address": "192.0.2.1:443" })), "192.0.2.1");
+    assert.equal(ip(req({ "cloudfront-viewer-address": "2001:db8::1:443" })), "2001:db8::1");
+    assert.equal(ip(req({})), undefined);
+  });
+  test("with an origin secret, refuses requests that didn't come through the distribution", () => {
+    const ip = cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: "s3cret-example" } });
+    const viewer = { "cloudfront-viewer-address": "192.0.2.1:443" };
+    assert.equal(ip(req(viewer)), undefined);
+    assert.equal(ip(req({ ...viewer, "x-origin-verify": "wrong" })), undefined);
+    assert.equal(ip(req({ ...viewer, "x-origin-verify": "s3cret-example" })), "192.0.2.1");
+  });
+});
+
+test("cookies use the __Host- prefix when secure", async () => {
+  const t = setup();
+  const auth = doormanHono(t.d, { origin: ORIGIN, ip: cloudFrontViewerIp() });
+  const a = new Hono<DoormanEnv>();
+  a.route("/a", auth.routes);
+  t.tick(31_000);
+  const r = await a.request(`${ORIGIN}/a/check`, {
+    method: "POST",
+    headers: { origin: ORIGIN, "cloudfront-viewer-address": "192.0.2.1:443", "content-type": "application/json" },
+    body: JSON.stringify({ phone: ADMIN, code: "123456" }),
+  });
+  assert.match(r.headers.get("set-cookie") ?? "", /^__Host-doorman_session=.*Path=\/.*Secure/);
 });

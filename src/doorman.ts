@@ -3,7 +3,7 @@ import { type CodeProvider, CodeProviderError } from "./codes.ts";
 import { maskPhone, type PhoneParser, usPhone } from "./phone.ts";
 import type { Item, Store } from "./store.ts";
 
-/** A person (signs in by phone), a device (paired by a signed-in person), or a test runner (API key, non-production). */
+/** A person (signs in by phone), a device (paired by a signed-in person), or a test runner (API key, testSignIn only). */
 export type PrincipalKind = "person" | "device" | "test";
 
 /** Role name → the permissions it grants. "*" grants every permission. */
@@ -48,19 +48,22 @@ export interface SessionTimes {
 export interface DoormanOptions {
   store: Store;
   codes: CodeProvider;
-  /** True on the production stage: refuses a fixed-code provider and test API keys. */
-  production: boolean;
+  /**
+   * Allows the fixed-code provider and test API keys. Off unless set to true: turn it on only for local development
+   * and stages nobody else can reach.
+   */
+  testSignIn?: boolean;
   /** The app's roles. "admin" is built in (every permission) and can't be redefined or granted. */
   roles: RoleMap;
   /** Phone numbers that are always admins, from configuration (not the table). Remove one to revoke it. */
   admins?: string[];
   phone?: PhoneParser;
   sessions?: { person?: SessionTimes; device?: SessionTimes };
-  /** Most codes texted per day, across everyone. Default 50. Fixed-code providers aren't counted. */
-  textsPerDay?: number;
+  /** Daily ceilings on texts sent: for the whole app (default 200) and for each number (default 20). */
+  limits?: { textsPerDay?: number; codesPerNumberPerDay?: number };
   /**
-   * Sign-in calls take at least this long (plus jitter), so a stranger's number (no text sent) answers no faster
-   * than a team member's (a call to the provider). Default 800. Set 0 in tests.
+   * How long every sign-in call takes, in milliseconds (plus jitter), whatever the number. Provider calls that
+   * haven't answered by then are abandoned. Default 1500. Set 0 in tests.
    */
   minSignInMs?: number;
   /** Structured log events. Phone numbers in them are masked. Default: one JSON line on stdout. */
@@ -133,20 +136,22 @@ export function createDoorman(opts: DoormanOptions) {
   const log =
     opts.log ?? ((event: string, data: Record<string, unknown>) => console.log(JSON.stringify({ event, ...data })));
   const sessionTimes = { ...DEFAULT_SESSIONS, ...opts.sessions };
-  const textsPerDay = opts.textsPerDay ?? 50;
-  const minSignInMs = opts.minSignInMs ?? 800;
-  /** Runs `fn`, then waits until `minSignInMs` (plus up to 200 ms of jitter) has passed since the start. */
-  async function padded<T>(fn: () => Promise<T>): Promise<T> {
+  const textsPerDay = opts.limits?.textsPerDay ?? 200;
+  const codesPerNumberPerDay = opts.limits?.codesPerNumberPerDay ?? 20;
+  const minSignInMs = opts.minSignInMs ?? 1500;
+  const testSignIn = opts.testSignIn === true;
+  /** Runs `fn`, then waits until `minSignInMs` (plus jitter) has passed. Provider calls get a deadline inside it. */
+  async function padded<T>(fn: (signal?: AbortSignal) => Promise<T>): Promise<T> {
     const until = performance.now() + (minSignInMs > 0 ? minSignInMs + randomInt(200) : 0);
     try {
-      return await fn();
+      return await fn(minSignInMs > 300 ? AbortSignal.timeout(minSignInMs - 250) : undefined);
     } finally {
       const left = until - performance.now();
       if (left > 0) await new Promise((r) => setTimeout(r, left));
     }
   }
 
-  if (opts.production && codes.kind === "fixed") throw new Error("doorman: a fixed-code provider can't run in production");
+  if (codes.kind === "fixed" && !testSignIn) throw new Error("doorman: the fixed-code provider needs testSignIn: true");
   if (ADMIN_ROLE in opts.roles) throw new Error(`doorman: "${ADMIN_ROLE}" is built in and can't be redefined`);
   const roles: RoleMap = { ...opts.roles, [ADMIN_ROLE]: ["*"] };
   const admins = new Set(
@@ -178,7 +183,13 @@ export function createDoorman(opts: DoormanOptions) {
 
   async function loadPrincipal(id: string) {
     const i = await store.get("PRINCIPAL", id);
-    return i && !revokedAdmin(i) ? { item: i, principal: toPrincipal(i) } : undefined;
+    if (!i) return undefined;
+    if (revokedAdmin(i)) {
+      // Record the revocation, so sessions from before it stay ended if the number is added back later.
+      if (i.signedOutAt === undefined) await store.update("PRINCIPAL", id, { signedOutAt: now() });
+      return undefined;
+    }
+    return { item: i, principal: toPrincipal(i) };
   }
 
   /** Fixed-window limit: true while `key` has been used fewer than `max` times in this window. */
@@ -279,71 +290,66 @@ export function createDoorman(opts: DoormanOptions) {
   // ---------- sign-in by phone code ----------
 
   /**
-   * Texts a code if the number belongs to the team. Every other number gets the same answer and no text, so a
-   * stranger costs nothing and the reply doesn't say who's on the team.
+   * Texts a code if the number belongs to the team. Every number gets the same answers, team or not: a stranger
+   * costs nothing and the reply doesn't say who's on the team.
    */
-  const startSignIn = (input: string, ip: string) => padded(() => startSignInNow(input, ip));
-  async function startSignInNow(input: string, ip: string): Promise<StartResult> {
+  const startSignIn = (input: string, ip: string) => padded((signal) => startSignInNow(input, ip, signal));
+  async function startSignInNow(input: string, ip: string, signal?: AbortSignal): Promise<StartResult> {
     const phone = parsePhone(input);
     if (!phone) return { ok: false, error: "invalid_phone" };
-    // Per IP first. The per-number limits are per number *and* IP, so someone who knows a member's number can't
-    // use up that member's codes from their own address. The daily per-number ceiling bounds cost if they rotate
-    // addresses (Twilio's own per-number limits also apply).
     if (
       !(await within(`start:ip:${ip}`, 30, 3600)) ||
       !(await within(`start:${phone}:ip:${ip}`, 1, 30)) ||
       !(await within(`start:${phone}:ip:${ip}`, 5, 3600)) ||
-      !(await within(`start:${phone}`, 20, DAY_S))
+      !(await within(`start:${phone}`, codesPerNumberPerDay, DAY_S))
     ) {
       return { ok: false, error: "rate_limited" };
     }
     const day = `texts#${DAY_S}#${Math.floor(sec() / DAY_S)}`;
     const capped = () => {
       log("signin.text_cap", { max: textsPerDay });
-      return { ok: false, error: "unavailable" } as const; // the same for everyone, team or not
+      return { ok: false, error: "unavailable" } as const;
     };
     if (!(await knownPhone(phone))) {
       if (codes.kind === "real" && Number((await store.get("RATE", day))?.n ?? 0) >= textsPerDay) return capped();
       log("signin.unknown", { phone: maskPhone(phone) });
       return { ok: true };
     }
-    // Raise the counter first and check the new value, so parallel requests can't all slip under the cap.
     if (codes.kind === "real" && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
     try {
-      await codes.send(phone);
+      await codes.send(phone, signal);
+      log("signin.code_sent", { phone: maskPhone(phone) });
     } catch (e) {
-      if (!(e instanceof CodeProviderError)) throw e;
-      if (codes.kind === "real") await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S); // nothing was sent
-      log("signin.send_failed", { phone: maskPhone(phone), reason: e.reason, detail: e.message });
-      return { ok: false, error: e.reason };
+      const known = e instanceof CodeProviderError;
+      log("signin.send_failed", { phone: maskPhone(phone), reason: known ? e.reason : "error", detail: String((e as Error).message) });
+      if (codes.kind === "real" && known && e.notSent) await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S);
     }
-    log("signin.code_sent", { phone: maskPhone(phone) });
-    return { ok: true };
+    return { ok: true }; // the same as for a stranger, whatever the provider said
   }
 
-  const checkSignIn = (input: string, code: string, ip: string) => padded(() => checkSignInNow(input, code, ip));
-  async function checkSignInNow(input: string, code: string, ip: string): Promise<CheckResult> {
+  const checkSignIn = (input: string, code: string, ip: string) => padded((signal) => checkSignInNow(input, code, ip, signal));
+  async function checkSignInNow(input: string, code: string, ip: string, signal?: AbortSignal): Promise<CheckResult> {
     const phone = parsePhone(input);
     if (!phone) return { ok: false, error: "invalid_code" };
     if (!(await within(`check:ip:${ip}`, 60, 3600)) || !(await within(`check:${phone}:ip:${ip}`, 10, 900))) {
       return { ok: false, error: "rate_limited" };
     }
+    if (!(await within(`check:${phone}`, 10, 900))) return { ok: false, error: "invalid_code" };
     if (typeof code !== "string" || !/^\d{4,10}$/.test(code.trim())) return { ok: false, error: "invalid_code" };
-    if (!(await knownPhone(phone))) return { ok: false, error: "invalid_code" }; // nothing was sent
-    let ok: boolean;
+    if (!(await knownPhone(phone))) return { ok: false, error: "invalid_code" };
+    let ok = false;
     try {
-      ok = await codes.check(phone, code.trim());
+      ok = await codes.check(phone, code.trim(), signal);
     } catch (e) {
-      if (!(e instanceof CodeProviderError)) throw e;
-      log("signin.check_failed", { phone: maskPhone(phone), reason: e.reason, detail: e.message });
-      return { ok: false, error: e.reason };
+      const known = e instanceof CodeProviderError;
+      log("signin.check_failed", { phone: maskPhone(phone), reason: known ? e.reason : "error", detail: String((e as Error).message) });
     }
     if (!ok) {
       log("signin.failed", { phone: maskPhone(phone) });
       return { ok: false, error: "invalid_code" };
     }
     const principal = await principalForPhone(phone);
-    if (!principal) return { ok: false, error: "invalid_code" }; // removed between sending and checking
+    if (!principal) return { ok: false, error: "invalid_code" };
     log("signin.ok", { principal: principal.id, phone: maskPhone(phone) });
     return { ok: true, session: await createSession(principal), principal };
   }
@@ -376,14 +382,14 @@ export function createDoorman(opts: DoormanOptions) {
     if (id && id.length <= 100) await store.delete("SESSION", sha(id));
   }
 
-  // ---------- test principals (non-production only) ----------
+  // ---------- test principals (testSignIn only) ----------
 
   /**
-   * Creates a test principal and returns its API key, the only time the key is shown. Not on production. Revoke it
+   * Creates a test principal and returns its API key, the only time the key is shown. Needs `testSignIn`. Revoke it
    * by removing the principal from the team.
    */
   async function createTestPrincipal(input: { name: string; roles: string[] }) {
-    if (opts.production) throw new DoormanError("forbidden", "test principals can't exist in production");
+    if (!testSignIn) throw new DoormanError("forbidden", "test principals need testSignIn: true");
     const name = cleanName(input.name);
     if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
     for (const r of input.roles) {
@@ -397,9 +403,9 @@ export function createDoorman(opts: DoormanOptions) {
     return { principal: (await loadPrincipal(id))?.principal as Principal, key };
   }
 
-  /** The test principal behind an API key, or null. Always null in production. */
+  /** The test principal behind an API key, or null. Always null without `testSignIn`. */
   async function apiKey(key: string | undefined): Promise<Principal | null> {
-    if (opts.production || !key?.startsWith(TEST_KEY_PREFIX) || key.length > 100) return null;
+    if (!testSignIn || !key?.startsWith(TEST_KEY_PREFIX) || key.length > 100) return null;
     const k = await store.get("KEY", sha(key));
     if (!k) return null;
     return (await loadPrincipal(String(k.principalId)))?.principal ?? null;
@@ -540,6 +546,6 @@ export function createDoorman(opts: DoormanOptions) {
     pairingStatus,
     /** The roles an app declared, plus "admin". */
     roles: Object.freeze({ ...roles }),
-    production: opts.production,
+    testSignIn,
   };
 }

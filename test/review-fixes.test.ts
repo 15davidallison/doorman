@@ -39,20 +39,31 @@ describe("phone links and partial failures", () => {
 });
 
 describe("rate limits", () => {
-  test("a stranger using up a member's limits doesn't stop the member", async () => {
-    const t = setup();
-    const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
-    await t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    t.tick(3600_000);
-    for (let i = 0; i < 12; i++) await t.d.checkSignIn(STAFF, "000000", OTHER_IP);
-    assert.deepEqual(await t.d.checkSignIn(STAFF, "000000", OTHER_IP), { ok: false, error: "rate_limited" });
+  test("someone else's code requests don't use up a member's", async () => {
+    const codes = recordingProvider("424242");
+    const t = setup({ codes, admins: [ADMIN, STAFF] });
+    for (let i = 0; i < 6; i++) {
+      await t.d.startSignIn(STAFF, OTHER_IP);
+      t.tick(31_000);
+    }
+    assert.deepEqual(await t.d.startSignIn(STAFF, OTHER_IP), { ok: false, error: "rate_limited" });
+    const before = codes.sent.length;
     assert.ok((await t.d.startSignIn(STAFF, IP)).ok);
-    assert.ok((await t.d.checkSignIn(STAFF, "123456", IP)).ok);
+    assert.equal(codes.sent.length, before + 1);
+  });
+
+  test("guesses for one number are limited across all addresses, and the answer stays invalid_code", async () => {
+    const codes = recordingProvider("424242");
+    const t = setup({ codes, admins: [ADMIN, STAFF] });
+    for (let i = 0; i < 10; i++) await t.d.checkSignIn(STAFF, "000000", `198.51.100.${i}`);
+    assert.deepEqual(await t.d.checkSignIn(STAFF, "424242", IP), { ok: false, error: "invalid_code" });
+    t.tick(901_000);
+    assert.ok((await t.d.checkSignIn(STAFF, "424242", IP)).ok);
   });
 
   test("parallel requests can't exceed the daily text cap", async () => {
     const codes = recordingProvider();
-    const t = setup({ codes, textsPerDay: 2, admins: [ADMIN, OWNER, STAFF] });
+    const t = setup({ codes, limits: { textsPerDay: 2 }, admins: [ADMIN, OWNER, STAFF] });
     const ips = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"];
     await Promise.all(ips.map((ip, i) => t.d.startSignIn([ADMIN, OWNER, STAFF, ADMIN, OWNER][i], ip)));
     assert.equal(codes.sent.length, 2);
@@ -64,12 +75,12 @@ describe("rate limits", () => {
     const flaky = {
       ...codes,
       async send(phone: string) {
-        if (down) throw new (await import("../src/index.ts")).CodeProviderError("unavailable", "outage");
+        if (down) throw new (await import("../src/index.ts")).CodeProviderError("unavailable", "refused", true);
         return codes.send(phone);
       },
     };
-    const t = setup({ codes: flaky, textsPerDay: 1 });
-    assert.deepEqual(await t.d.startSignIn(ADMIN, IP), { ok: false, error: "unavailable" });
+    const t = setup({ codes: flaky, limits: { textsPerDay: 1 } });
+    assert.deepEqual(await t.d.startSignIn(ADMIN, IP), { ok: true }); // the same answer as for a stranger
     down = false;
     t.tick(31_000);
     assert.ok((await t.d.startSignIn(ADMIN, IP)).ok);
@@ -110,7 +121,7 @@ describe("pairing races", () => {
 describe("admins from configuration", () => {
   test("removing a number from admins ends its sessions and sign-in, and frees the number", async () => {
     const store = new MemoryStore();
-    const base = { store, codes: fixedCode(), production: false, roles: ROLES, minSignInMs: 0 };
+    const base = { store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES, minSignInMs: 0 };
     const before = createDoorman({ ...base, admins: [ADMIN, OWNER] });
     const first = await before.checkSignIn(ADMIN, "123456", IP);
     assert.ok(first.ok);
@@ -141,4 +152,21 @@ describe("updates", () => {
     await s.put({ pk: "A", sk: "1" });
     await assert.rejects(s.update("A", "1", {}), /no fields/);
   });
+});
+
+test("putting a number back in admins doesn't bring back sessions from before its removal", async () => {
+  let clock = Date.UTC(2030, 0, 1);
+  const now = () => clock;
+  const store = new MemoryStore(now);
+  const base = { store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES, minSignInMs: 0, now };
+  const first = await createDoorman({ ...base, admins: [ADMIN] }).checkSignIn(ADMIN, "123456", IP);
+  clock += 1000;
+  assert.ok(first.ok);
+  const removed = createDoorman({ ...base, admins: [] });
+  assert.equal(await removed.session(first.session.id), null); // used while removed
+  clock += 1000;
+  const again = createDoorman({ ...base, admins: [ADMIN] });
+  assert.equal(await again.session(first.session.id), null);
+  const fresh = await again.checkSignIn(ADMIN, "123456", OTHER_IP);
+  assert.ok(fresh.ok && (await again.session(fresh.session.id)));
 });

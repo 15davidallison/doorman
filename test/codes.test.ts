@@ -65,7 +65,7 @@ describe("twilioVerify", () => {
 });
 
 test("fixedCode accepts only its code", async () => {
-  const p = fixedCode();
+  const p = fixedCode("123456");
   assert.equal(p.kind, "fixed");
   assert.equal(await p.check("+12025550100", "123456"), true);
   assert.equal(await p.check("+12025550100", "654321"), false);
@@ -78,4 +78,18 @@ test("usPhone", () => {
   for (const bad of ["", "555-0100", "0025550100", "2021550100", "+44 20 7946 0000", "202555010a", "2".repeat(40)]) {
     assert.equal(usPhone(bad), undefined, bad);
   }
+});
+
+test("fixedCode needs an explicit code of 6-10 digits", () => {
+  assert.throws(() => fixedCode(undefined as unknown as string), /6-10 digits/);
+  assert.throws(() => fixedCode("1234"), /6-10 digits/);
+});
+
+test("twilioVerify marks refusals as not sent, and lack of an answer as unknown", async () => {
+  const refused = fakeFetch(() => json(400, { code: 60200 }));
+  await assert.rejects(twilioVerify({ ...opts, fetch: refused.f }).send("+12025550100"), { notSent: true });
+  const offline = (async () => {
+    throw new DOMException("timed out", "TimeoutError");
+  }) as unknown as typeof fetch;
+  await assert.rejects(twilioVerify({ ...opts, fetch: offline }).send("+12025550100"), { notSent: false });
 });
