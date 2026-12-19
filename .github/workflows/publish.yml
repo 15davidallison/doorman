@@ -1,0 +1,53 @@
+name: publish
+
+# Stages the tagged version on npm with trusted publishing (OIDC): no npm token is stored anywhere. A staged version
+# isn't installable until a maintainer approves it on npmjs.com (Staged Packages) or with `npm stage approve`, with 2FA.
+# npmjs.com trusts this repository and this workflow file (publish.yml) for @opinionatedsoftware/doorman.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: Tag matches package.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match package.json version $version"
+            exit 1
+          fi
+      - name: npm with staged publishing (11.15.0 or later)
+        run: npm install --global npm@11.21.3 && npm --version
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - name: Stage for approval
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [[ "$version" == *-* ]]; then
+            npm stage publish --access public --tag next # a prerelease (e.g. 1.2.0-rc.1) never becomes "latest"
+          else
+            npm stage publish --access public
+          fi
+          echo "::notice::staged $version: approve it on npmjs.com (Staged Packages) to release it"
