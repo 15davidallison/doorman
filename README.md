@@ -187,9 +187,11 @@ Without it, all of these are refused.
   URL with IAM auth and origin access control). Requests without a trusted address are refused.
 - **Your own origin.** Pass the app's public origin as `origin`; state-changing requests from other origins are refused.
 - **Twilio protections.** Turn on Fraud Guard and limit Geo Permissions to the countries you serve.
+- **A code provider that limits attempts per code.** doorman leaves wrong-guess limits per code to the provider.
+  `twilioVerify` does this. A custom `CodeProvider` must do it too.
 
-Sign-in is rate limited per address and per number, texting has daily ceilings (`limits`), and sign-in answers are
-the same, and take the same time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
+Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answers are the same, and take the same
+time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
 `signin.failed`, `team.changed`, …) with phone numbers masked.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.

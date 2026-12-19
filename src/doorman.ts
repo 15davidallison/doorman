@@ -223,7 +223,8 @@ export function createDoorman(opts: DoormanOptions) {
     if (!i) return undefined;
     if (revokedAdmin(i)) {
       // Record the revocation, so sessions from before it stay ended if the number is added back later.
-      if (i.signedOutAt === undefined) await store.update("PRINCIPAL", id, { signedOutAt: now() });
+      // Always a fresh stamp: after a remove, re-add, remove cycle the old one predates the sessions in between.
+      await store.update("PRINCIPAL", id, { signedOutAt: now() });
       return undefined;
     }
     return { item: i, principal: toPrincipal(i) };
@@ -338,7 +339,7 @@ export function createDoorman(opts: DoormanOptions) {
       !(await within(`start:ip:${ip}`, 30, 3600)) ||
       !(await within(`start:${phone}:ip:${ip}`, 1, 30)) ||
       !(await within(`start:${phone}:ip:${ip}`, 5, 3600)) ||
-      (!admins.has(phone) && !(await within(`start:${phone}`, codesPerNumberPerDay, DAY_S)))
+      !(await within(`start:${phone}`, codesPerNumberPerDay, DAY_S))
     ) {
       return { ok: false, error: "rate_limited" };
     }
@@ -352,8 +353,7 @@ export function createDoorman(opts: DoormanOptions) {
       log("signin.unknown", { phone: maskPhone(phone) });
       return { ok: true };
     }
-    // Configured admins don't count toward the app's daily ceiling, so they can always sign in.
-    const counted = codes.kind === "real" && !admins.has(phone);
+    const counted = codes.kind === "real";
     if (counted && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
     try {
       await codes.send(phone, signal);

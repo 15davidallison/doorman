@@ -17,5 +17,4 @@ First release.
 - Table schema version 1 (`docs/schema.md`).
 - `cloudFrontViewerIp` requires an origin secret (32+ characters) or `reachableOnlyThroughCloudFront: true`, and keys
   IPv6 addresses by /64.
-- Configured admins have their own texting allowance.
 - `Store.update` and `Store.delete` take an optional condition, checked atomically; `delete` returns the deleted item.

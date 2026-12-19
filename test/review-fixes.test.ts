@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDoorman, fixedCode, type Item, MemoryStore, type Store } from "../src/index.ts";
-import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, setup, signIn } from "./helpers.ts";
+import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, STRANGER, setup, signIn } from "./helpers.ts";
 
 const OTHER_IP = "198.51.100.7";
 
@@ -59,20 +59,33 @@ describe("rate limits", () => {
     assert.ok((await t.d.checkSignIn(STAFF, "424242", IP)).ok);
   });
 
-  test("configured admins have their own allowance", async () => {
-    const codes = recordingProvider();
-    const t = setup({ codes, limits: { textsPerDay: 1, codesPerNumberPerDay: 1 } });
-    const admin = await t.d.checkSignIn(ADMIN, "424242", IP);
+  test("admin, member and stranger numbers get the same answers at the per-number limit", async () => {
+    const t = setup({ codes: recordingProvider(), limits: { codesPerNumberPerDay: 2 } });
+    const admin = await t.d.checkSignIn(ADMIN, "424242", IP); // no text needed
     assert.ok(admin.ok);
     await t.d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    assert.ok((await t.d.startSignIn(STAFF, IP)).ok); // uses the app's allowance
-    t.tick(31_000);
-    assert.deepEqual(await t.d.startSignIn(STAFF, OTHER_IP), { ok: false, error: "rate_limited" });
-    for (let i = 0; i < 3; i++) {
-      t.tick(31_000);
-      assert.ok((await t.d.startSignIn(ADMIN, IP)).ok);
+    t.tick(86_400_000); // a fresh day for every number
+    for (const phone of [ADMIN, STAFF, STRANGER]) {
+      const answers = [];
+      for (let i = 0; i < 3; i++) answers.push(await t.d.startSignIn(phone, `198.51.100.${i + 10}`));
+      assert.deepEqual(answers, [{ ok: true }, { ok: true }, { ok: false, error: "rate_limited" }], phone);
     }
-    assert.equal(codes.sent.filter((p) => p === ADMIN).length, 3);
+  });
+
+  test("admin, member and stranger numbers get the same answers at the daily text cap", async () => {
+    const codes = recordingProvider();
+    const t = setup({ codes, limits: { textsPerDay: 1 } });
+    const admin = await t.d.checkSignIn(ADMIN, "424242", IP); // no text needed
+    assert.ok(admin.ok);
+    await t.d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    assert.ok((await t.d.startSignIn(OWNER, IP)).ok); // a stranger: nothing sent
+    await t.d.addPerson(admin.principal, { phone: OWNER, name: "Olive", roles: ["owner"] });
+    t.tick(31_000);
+    assert.ok((await t.d.startSignIn(OWNER, IP)).ok); // uses the day's only text
+    for (const phone of [ADMIN, STAFF, STRANGER]) {
+      assert.deepEqual(await t.d.startSignIn(phone, OTHER_IP), { ok: false, error: "unavailable" }, phone);
+    }
+    assert.deepEqual(codes.sent, [OWNER]);
   });
 
   test("parallel requests can't exceed the daily text cap", async () => {
@@ -208,6 +221,26 @@ test("a removed admin's idle session stays ended when the number is added back",
   clock += 1000;
   const removedAgain = createDoorman({ ...base, admins: [OWNER] });
   assert.ok((await removedAgain.checkSignIn(OWNER, "123456", "203.0.113.5")).ok);
+  clock += 1000;
+  assert.equal(await createDoorman({ ...base, admins: [ADMIN, OWNER] }).session(second.session.id), null);
+});
+
+test("a revoked admin seen again after a missed sync gets a fresh sign-out", async () => {
+  let clock = Date.UTC(2030, 0, 1);
+  const now = () => clock;
+  const store = new MemoryStore(now);
+  const base = { store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES, minSignInMs: 0, now };
+  const first = await createDoorman({ ...base, admins: [ADMIN, OWNER] }).checkSignIn(ADMIN, "123456", IP);
+  assert.ok(first.ok);
+  clock += 1000;
+  assert.equal(await createDoorman({ ...base, admins: [OWNER] }).session(first.session.id), null);
+  clock += 1000;
+  const second = await createDoorman({ ...base, admins: [ADMIN, OWNER] }).checkSignIn(ADMIN, "123456", OTHER_IP);
+  assert.ok(second.ok);
+  clock += 1000;
+  // The recorded list loses the number without a removal being recorded (a sync that never ran or was overwritten).
+  await store.put({ pk: "SETTINGS", sk: "admins", phones: [OWNER] });
+  assert.equal(await createDoorman({ ...base, admins: [OWNER] }).session(second.session.id), null);
   clock += 1000;
   assert.equal(await createDoorman({ ...base, admins: [ADMIN, OWNER] }).session(second.session.id), null);
 });
