@@ -15,33 +15,33 @@ shared service.
 - **Your data stays in your app.** One DynamoDB table per app, in the app's own AWS account. There's no central
   server, so one app's outage or departure doesn't affect another.
 
-doorman is written for [SST](https://sst.dev) v4 apps with a [Hono](https://hono.dev) API, and ships TypeScript
-source. It's versioned by git tag; see [CHANGELOG.md](CHANGELOG.md).
+doorman is written for [SST](https://sst.dev) v4 apps with a [Hono](https://hono.dev) API. It's published to npm as
+`@opinionatedsoftware/doorman` (compiled JavaScript with type declarations), from GitHub Actions with provenance; see
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
 ```
-npm i --save-exact github:15davidallison/doorman#v0.1.0
+npm i --save-exact @opinionatedsoftware/doorman
 ```
 
-Commit your lockfile: it pins the exact commit. Set `"allowImportingTsExtensions": true` in your `tsconfig.json`: the package ships TypeScript source and your
-typecheck reads it. Install the peer dependencies for the entry points you use: `hono` for `doorman/hono`,
-`@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` for `doorman/dynamo`, `react` for `doorman/react`.
+Install the peer dependencies for the entry points you use: `hono` for `…/hono`,
+`@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` for `…/dynamo`, `react` for `…/react`.
 
 | Entry point | What it holds |
 |---|---|
-| `doorman` | `createDoorman`, code providers, phone parsing, `MemoryStore` |
-| `doorman/hono` | The routes to mount, plus `authenticate`, `requirePermission`, `sameOrigin` middleware |
-| `doorman/dynamo` | `DynamoStore` and `doormanTable` (the table's shape for SST) |
-| `doorman/client` | Browser fetch wrappers |
-| `doorman/react` | `useDoorman`, `useSignIn`, `useTeam` |
+| `@opinionatedsoftware/doorman` | `createDoorman`, code providers, phone parsing, `MemoryStore` |
+| `@opinionatedsoftware/doorman/hono` | The routes to mount, plus `authenticate`, `requirePermission`, `sameOrigin` middleware |
+| `@opinionatedsoftware/doorman/dynamo` | `DynamoStore` and `doormanTable` (the table's shape for SST) |
+| `@opinionatedsoftware/doorman/client` | Browser fetch wrappers |
+| `@opinionatedsoftware/doorman/react` | `useDoorman`, `useSignIn`, `useTeam` |
 
 ## Quickstart
 
 **1. The table and secrets** (`sst.config.ts`):
 
 ```ts
-const { doormanTable } = await import("doorman/dynamo");
+const { doormanTable } = await import("@opinionatedsoftware/doorman/dynamo");
 
 const auth = new sst.aws.Dynamo("Doorman", {
   ...doormanTable,
@@ -67,9 +67,9 @@ Serve the API through CloudFront, and have the distribution add the `OriginVerif
 ```ts
 import { Hono } from "hono";
 import { Resource } from "sst";
-import { createDoorman, twilioVerify } from "doorman";
-import { DynamoStore } from "doorman/dynamo";
-import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "doorman/hono";
+import { createDoorman, twilioVerify } from "@opinionatedsoftware/doorman";
+import { DynamoStore } from "@opinionatedsoftware/doorman/dynamo";
+import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "@opinionatedsoftware/doorman/hono";
 
 const doorman = createDoorman({
   store: new DynamoStore(Resource.Doorman.name),
@@ -103,8 +103,8 @@ app.post("/api/menu", auth.requirePermission("menu.edit"), async (c) => {
 **3. The screens** (React):
 
 ```tsx
-import { doormanClient } from "doorman/client";
-import { useDoorman, useSignIn } from "doorman/react";
+import { doormanClient } from "@opinionatedsoftware/doorman/client";
+import { useDoorman, useSignIn } from "@opinionatedsoftware/doorman/react";
 
 const client = doormanClient("/api/auth");
 

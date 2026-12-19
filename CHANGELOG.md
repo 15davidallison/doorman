@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.1 (2026-12-18)
+
+Packaging only; no API changes.
+
+- Published to npm as `@opinionatedsoftware/doorman`, with provenance. Install with
+  `npm i --save-exact @opinionatedsoftware/doorman` and import from `@opinionatedsoftware/doorman` (and `/hono`,
+  `/dynamo`, `/client`, `/react`).
+- Ships compiled JavaScript and type declarations, so it loads in plain Node (tests, `node --watch`) as well as in
+  bundlers. `allowImportingTsExtensions` is no longer needed in your `tsconfig.json`.
+- The `github:` install of v0.1.0 is replaced by the npm package.
+
 ## v0.1.0 (2026-12-18)
 
 First release.
