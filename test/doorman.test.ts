@@ -79,13 +79,16 @@ describe("sign-in", () => {
   });
 
   test("stops texting at the daily cap, with the same answer for everyone", async () => {
-    const codes = recordingProvider();
+    const codes = recordingProvider("424242");
     const { d, tick } = setup({ codes, limits: { textsPerDay: 1 } });
-    assert.ok((await d.startSignIn(ADMIN, IP)).ok);
+    const admin = await d.checkSignIn(ADMIN, "424242", IP);
+    assert.ok(admin.ok);
+    await d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    assert.ok((await d.startSignIn(STAFF, IP)).ok);
     tick(31_000);
-    assert.deepEqual(await d.startSignIn(ADMIN, IP), { ok: false, error: "unavailable" });
+    assert.deepEqual(await d.startSignIn(STAFF, IP), { ok: false, error: "unavailable" });
     assert.deepEqual(await d.startSignIn(STRANGER, IP), { ok: false, error: "unavailable" });
-    assert.equal(codes.sent.length, 1);
+    assert.deepEqual(codes.sent, [STAFF]);
   });
 
   test("logs mask phone numbers", async () => {

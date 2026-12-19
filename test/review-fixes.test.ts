@@ -52,20 +52,37 @@ describe("rate limits", () => {
     assert.equal(codes.sent.length, before + 1);
   });
 
-  test("guesses for one number are limited across all addresses, and the answer stays invalid_code", async () => {
+  test("junk guesses from other addresses don't stop a member's real code", async () => {
     const codes = recordingProvider("424242");
     const t = setup({ codes, admins: [ADMIN, STAFF] });
-    for (let i = 0; i < 10; i++) await t.d.checkSignIn(STAFF, "000000", `198.51.100.${i}`);
-    assert.deepEqual(await t.d.checkSignIn(STAFF, "424242", IP), { ok: false, error: "invalid_code" });
-    t.tick(901_000);
+    for (let i = 0; i < 30; i++) await t.d.checkSignIn(STAFF, i % 2 ? "abc" : "000000", `198.51.100.${i}`);
     assert.ok((await t.d.checkSignIn(STAFF, "424242", IP)).ok);
   });
 
-  test("parallel requests can't exceed the daily text cap", async () => {
+  test("configured admins have their own allowance", async () => {
     const codes = recordingProvider();
-    const t = setup({ codes, limits: { textsPerDay: 2 }, admins: [ADMIN, OWNER, STAFF] });
-    const ips = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"];
-    await Promise.all(ips.map((ip, i) => t.d.startSignIn([ADMIN, OWNER, STAFF, ADMIN, OWNER][i], ip)));
+    const t = setup({ codes, limits: { textsPerDay: 1, codesPerNumberPerDay: 1 } });
+    const admin = await t.d.checkSignIn(ADMIN, "424242", IP);
+    assert.ok(admin.ok);
+    await t.d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    assert.ok((await t.d.startSignIn(STAFF, IP)).ok); // uses the app's allowance
+    t.tick(31_000);
+    assert.deepEqual(await t.d.startSignIn(STAFF, OTHER_IP), { ok: false, error: "rate_limited" });
+    for (let i = 0; i < 3; i++) {
+      t.tick(31_000);
+      assert.ok((await t.d.startSignIn(ADMIN, IP)).ok);
+    }
+    assert.equal(codes.sent.filter((p) => p === ADMIN).length, 3);
+  });
+
+  test("parallel requests can't exceed the daily text cap", async () => {
+    const codes = recordingProvider("424242");
+    const t = setup({ codes, limits: { textsPerDay: 2 } });
+    const admin = await t.d.checkSignIn(ADMIN, "424242", IP);
+    assert.ok(admin.ok);
+    const members = ["+12025550111", "+12025550112", "+12025550113", "+12025550114", "+12025550115"];
+    for (const [i, phone] of members.entries()) await t.d.addPerson(admin.principal, { phone, name: `M${i}`, roles: ["staff"] });
+    await Promise.all(members.map((phone, i) => t.d.startSignIn(phone, `192.0.2.${10 + i}`)));
     assert.equal(codes.sent.length, 2);
   });
 
@@ -169,4 +186,42 @@ test("putting a number back in admins doesn't bring back sessions from before it
   assert.equal(await again.session(first.session.id), null);
   const fresh = await again.checkSignIn(ADMIN, "123456", OTHER_IP);
   assert.ok(fresh.ok && (await again.session(fresh.session.id)));
+});
+
+test("a removed admin's idle session stays ended when the number is added back", async () => {
+  let clock = Date.UTC(2030, 0, 1);
+  const now = () => clock;
+  const store = new MemoryStore(now);
+  const base = { store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES, minSignInMs: 0, now };
+  const first = await createDoorman({ ...base, admins: [ADMIN, OWNER] }).checkSignIn(ADMIN, "123456", IP);
+  assert.ok(first.ok);
+  clock += 1000;
+  // Deployed without the number. Its session isn't used, but the app handles some other request.
+  const removed = createDoorman({ ...base, admins: [OWNER] });
+  assert.ok((await removed.checkSignIn(OWNER, "123456", IP)).ok);
+  clock += 1000;
+  const again = createDoorman({ ...base, admins: [ADMIN, OWNER] });
+  assert.equal(await again.session(first.session.id), null);
+  // Removed, added back and removed again: sessions from in between end too.
+  const second = await again.checkSignIn(ADMIN, "123456", OTHER_IP);
+  assert.ok(second.ok);
+  clock += 1000;
+  const removedAgain = createDoorman({ ...base, admins: [OWNER] });
+  assert.ok((await removedAgain.checkSignIn(OWNER, "123456", "203.0.113.5")).ok);
+  clock += 1000;
+  assert.equal(await createDoorman({ ...base, admins: [ADMIN, OWNER] }).session(second.session.id), null);
+});
+
+describe("session settings", () => {
+  test("setting only idleDays keeps the one-year limit", async () => {
+    const t = setup({ sessions: { person: { idleDays: 400 } } });
+    const { session } = await signIn(t.d, ADMIN, t.tick);
+    t.tick(366 * 86400_000);
+    assert.equal(await t.d.session(session.id), null);
+  });
+  test("refuses zero, negative or missing values", () => {
+    assert.throws(() => setup({ sessions: { person: { idleDays: 0 } } }), /idleDays/);
+    assert.throws(() => setup({ sessions: { device: { idleDays: -1 } } }), /idleDays/);
+    assert.throws(() => setup({ sessions: { person: { idleDays: 30, maxDays: 0 } } }), /maxDays/);
+  });
 });

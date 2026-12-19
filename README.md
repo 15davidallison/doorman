@@ -24,7 +24,7 @@ source. It's versioned by git tag; see [CHANGELOG.md](CHANGELOG.md).
 npm i --save-exact github:15davidallison/doorman#v0.1.0
 ```
 
-Set `"allowImportingTsExtensions": true` in your `tsconfig.json`: the package ships TypeScript source and your
+Commit your lockfile: it pins the exact commit. Set `"allowImportingTsExtensions": true` in your `tsconfig.json`: the package ships TypeScript source and your
 typecheck reads it. Install the peer dependencies for the entry points you use: `hono` for `doorman/hono`,
 `@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` for `doorman/dynamo`, `react` for `doorman/react`.
 
@@ -51,7 +51,7 @@ const twilioKeySid = new sst.Secret("TwilioApiKeySid");
 const twilioKeySecret = new sst.Secret("TwilioApiKeySecret");
 const twilioService = new sst.Secret("TwilioVerifyServiceSid");
 const admins = new sst.Secret("DoormanAdmins"); // comma-separated phone numbers
-const originSecret = new sst.Secret("OriginVerify"); // a random value your CloudFront distribution sends
+const originSecret = new sst.Secret("OriginVerify"); // random, 32+ characters; your CloudFront distribution sends it
 
 new sst.aws.Function("Api", {
   handler: "api/lambda.handler",
@@ -158,10 +158,10 @@ Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOn
 ## Local development and tests
 
 Test sign-in is off unless you turn it on with `testSignIn: true`. Turn it on only where nobody else can reach the
-app, such as your own development stage, deciding from an explicit list so an unknown stage stays off:
+app, such as your own personal development stage, deciding from an explicit list so any other stage stays off:
 
 ```ts
-const testSignIn = Resource.App.stage === "dev";
+const testSignIn = ["dev-alex"].includes(Resource.App.stage); // your own stage, never a shared one
 
 createDoorman({
   // ...
@@ -182,8 +182,9 @@ Without it, all of these are refused.
 ## Deployment requirements
 
 - **A trusted client address.** `doormanHono` needs an `ip` function that reads an address your infrastructure sets
-  and clients can't. With CloudFront, use `cloudFrontViewerIp` with an origin secret, as in the Quickstart. Requests
-  without a trusted address are refused.
+  and clients can't. With CloudFront, use `cloudFrontViewerIp` with an origin secret (as in the Quickstart), or with
+  `reachableOnlyThroughCloudFront: true` when the function can't be reached any other way (for example a function
+  URL with IAM auth and origin access control). Requests without a trusted address are refused.
 - **Your own origin.** Pass the app's public origin as `origin`; state-changing requests from other origins are refused.
 - **Twilio protections.** Turn on Fraud Guard and limit Geo Permissions to the countries you serve.
 

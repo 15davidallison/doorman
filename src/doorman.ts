@@ -106,6 +106,15 @@ const DEFAULT_SESSIONS: { person: SessionTimes; device: SessionTimes } = {
   device: { idleDays: 30 },
 };
 
+function checkTimes(t: SessionTimes, kind: string): SessionTimes {
+  const positive = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n > 0;
+  if (!positive(t.idleDays)) throw new Error(`doorman: sessions.${kind}.idleDays must be a positive number`);
+  if (t.maxDays !== undefined && !positive(t.maxDays)) {
+    throw new Error(`doorman: sessions.${kind}.maxDays must be a positive number, or left out for no limit`);
+  }
+  return t;
+}
+
 const sha = (s: string) => createHash("sha256").update(s).digest("base64url");
 const token = () => randomBytes(32).toString("base64url");
 
@@ -135,7 +144,10 @@ export function createDoorman(opts: DoormanOptions) {
   const parsePhone = opts.phone ?? usPhone;
   const log =
     opts.log ?? ((event: string, data: Record<string, unknown>) => console.log(JSON.stringify({ event, ...data })));
-  const sessionTimes = { ...DEFAULT_SESSIONS, ...opts.sessions };
+  const sessionTimes = {
+    person: checkTimes({ ...DEFAULT_SESSIONS.person, ...opts.sessions?.person }, "person"),
+    device: checkTimes({ ...DEFAULT_SESSIONS.device, ...opts.sessions?.device }, "device"),
+  };
   const textsPerDay = opts.limits?.textsPerDay ?? 200;
   const codesPerNumberPerDay = opts.limits?.codesPerNumberPerDay ?? 20;
   const minSignInMs = opts.minSignInMs ?? 1500;
@@ -181,7 +193,32 @@ export function createDoorman(opts: DoormanOptions) {
    */
   const revokedAdmin = (i: Item) => i.viaAdmins === true && !(typeof i.phone === "string" && admins.has(i.phone));
 
+  /**
+   * Compares the admins list with the one last recorded in the table, once per process, and records a sign-out on
+   * every removed admin's account: their sessions stay ended even if the number is added back later.
+   */
+  let adminsSynced: Promise<void> | undefined;
+  const syncAdmins = () => {
+    adminsSynced ??= (async () => {
+      const current = [...admins].sort();
+      const recorded = ((await store.get("SETTINGS", "admins"))?.phones as string[] | undefined) ?? [];
+      for (const phone of recorded.filter((p) => !admins.has(p))) {
+        const link = await store.get("PHONE", phone);
+        const holder = link && (await store.get("PRINCIPAL", String(link.principalId)));
+        if (holder?.viaAdmins === true) {
+          await store.update("PRINCIPAL", holder.sk, { signedOutAt: now() });
+        }
+      }
+      if (recorded.join(",") !== current.join(",")) await store.put({ pk: "SETTINGS", sk: "admins", phones: current });
+    })().catch((e) => {
+      adminsSynced = undefined; // try again on the next request
+      throw e;
+    });
+    return adminsSynced;
+  };
+
   async function loadPrincipal(id: string) {
+    await syncAdmins();
     const i = await store.get("PRINCIPAL", id);
     if (!i) return undefined;
     if (revokedAdmin(i)) {
@@ -243,7 +280,7 @@ export function createDoorman(opts: DoormanOptions) {
     const times = p.kind === "device" ? sessionTimes.device : sessionTimes.person;
     const id = token();
     const idleS = times.idleDays * DAY_S;
-    const maxAt = times.maxDays ? now() + times.maxDays * DAY_S * 1000 : undefined;
+    const maxAt = times.maxDays !== undefined ? now() + times.maxDays * DAY_S * 1000 : undefined;
     await store.put({ pk: "SESSION", sk: sha(id), principalId: p.id, createdAt: now(), seenAt: now(), maxAt, expires: sec() + idleS });
     return { id, maxAgeS: idleS };
   }
@@ -301,7 +338,7 @@ export function createDoorman(opts: DoormanOptions) {
       !(await within(`start:ip:${ip}`, 30, 3600)) ||
       !(await within(`start:${phone}:ip:${ip}`, 1, 30)) ||
       !(await within(`start:${phone}:ip:${ip}`, 5, 3600)) ||
-      !(await within(`start:${phone}`, codesPerNumberPerDay, DAY_S))
+      (!admins.has(phone) && !(await within(`start:${phone}`, codesPerNumberPerDay, DAY_S)))
     ) {
       return { ok: false, error: "rate_limited" };
     }
@@ -315,14 +352,16 @@ export function createDoorman(opts: DoormanOptions) {
       log("signin.unknown", { phone: maskPhone(phone) });
       return { ok: true };
     }
-    if (codes.kind === "real" && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
+    // Configured admins don't count toward the app's daily ceiling, so they can always sign in.
+    const counted = codes.kind === "real" && !admins.has(phone);
+    if (counted && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
     try {
       await codes.send(phone, signal);
       log("signin.code_sent", { phone: maskPhone(phone) });
     } catch (e) {
       const known = e instanceof CodeProviderError;
       log("signin.send_failed", { phone: maskPhone(phone), reason: known ? e.reason : "error", detail: String((e as Error).message) });
-      if (codes.kind === "real" && known && e.notSent) await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S);
+      if (counted && known && e.notSent) await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S);
     }
     return { ok: true }; // the same as for a stranger, whatever the provider said
   }
@@ -334,7 +373,6 @@ export function createDoorman(opts: DoormanOptions) {
     if (!(await within(`check:ip:${ip}`, 60, 3600)) || !(await within(`check:${phone}:ip:${ip}`, 10, 900))) {
       return { ok: false, error: "rate_limited" };
     }
-    if (!(await within(`check:${phone}`, 10, 900))) return { ok: false, error: "invalid_code" };
     if (typeof code !== "string" || !/^\d{4,10}$/.test(code.trim())) return { ok: false, error: "invalid_code" };
     if (!(await knownPhone(phone))) return { ok: false, error: "invalid_code" };
     let ok = false;

@@ -19,21 +19,60 @@ export interface DoormanHonoOptions {
   ip: (c: Context) => string | undefined;
 }
 
+/** Where `cloudFrontViewerIp` may trust CloudFront-Viewer-Address from. */
+export type CloudFrontTrust =
+  /** A custom origin header your distribution adds, with a random value of at least 32 characters. */
+  | { originSecret: { header: string; value: string } }
+  /** Only if the function can't be reached except through your distribution (e.g. a function URL with IAM auth and OAC). */
+  | { reachableOnlyThroughCloudFront: true };
+
 /**
- * The caller's address from CloudFront-Viewer-Address, which CloudFront sets from the connection. Trust it only for
- * requests that came through your distribution: pass `originSecret`, a custom origin header your distribution adds
- * and clients can't know, unless the function can't be reached any other way.
+ * The caller's address from CloudFront-Viewer-Address ("ip:port"), which CloudFront sets from the connection. IPv6
+ * addresses are grouped by their /64 network, so one network shares one rate-limit key.
  */
-export function cloudFrontViewerIp(opts: { originSecret?: { header: string; value: string } } = {}) {
-  const expected = opts.originSecret && Buffer.from(opts.originSecret.value);
+export function cloudFrontViewerIp(trust: CloudFrontTrust) {
+  let expected: Buffer | undefined;
+  let header = "";
+  if ("originSecret" in trust) {
+    if (!trust.originSecret?.header || typeof trust.originSecret.value !== "string" || trust.originSecret.value.length < 32) {
+      throw new Error("cloudFrontViewerIp: originSecret needs a header name and a value of at least 32 characters");
+    }
+    expected = Buffer.from(trust.originSecret.value);
+    header = trust.originSecret.header;
+  } else if (trust?.reachableOnlyThroughCloudFront !== true) {
+    throw new Error("cloudFrontViewerIp: pass originSecret, or reachableOnlyThroughCloudFront: true");
+  }
   return (c: Context): string | undefined => {
-    if (opts.originSecret && expected) {
-      const got = Buffer.from(c.req.header(opts.originSecret.header) ?? "");
+    if (expected) {
+      const got = Buffer.from(c.req.header(header) ?? "");
       if (got.length !== expected.length || !timingSafeEqual(got, expected)) return undefined;
     }
-    const h = c.req.header("cloudfront-viewer-address");
-    return h?.slice(0, h.lastIndexOf(":")) || undefined;
+    return viewerKey(c.req.header("cloudfront-viewer-address"));
   };
+}
+
+/** "ip:port" → a rate-limit key: the IPv4 address, or the IPv6 /64 prefix. Undefined if it isn't one. */
+export function viewerKey(h: string | undefined): string | undefined {
+  if (!h) return undefined;
+  const cut = h.lastIndexOf(":");
+  if (cut <= 0 || !/^\d{1,5}$/.test(h.slice(cut + 1))) return undefined;
+  const addr = h.slice(0, cut);
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(addr)) return addr.split(".").every((o) => Number(o) <= 255) ? addr : undefined;
+  if (!addr.includes(":")) return undefined;
+  const v4 = addr.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (v4) return viewerKey(`${v4[1]}:0`);
+  const halves = addr.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = 8 - left.length - right.length;
+  if ((halves.length === 2 && fill < 1) || (halves.length === 1 && fill !== 0)) return undefined;
+  const groups = [...left, ...Array(halves.length === 2 ? fill : 0).fill("0"), ...right];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return undefined;
+  return `${groups
+    .slice(0, 4)
+    .map((g) => Number.parseInt(g, 16).toString(16))
+    .join(":")}::/64`;
 }
 
 const STATUS = { invalid_phone: 400, invalid_code: 400, rate_limited: 429, unavailable: 503 } as const;

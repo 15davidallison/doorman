@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Hono } from "hono";
-import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "../src/hono.ts";
+import { cloudFrontViewerIp, type DoormanEnv, doormanHono, viewerKey } from "../src/hono.ts";
 import { ADMIN, OWNER, STAFF, setup } from "./helpers.ts";
 
 const ORIGIN = "https://app.example.com";
 
 function app() {
   const t = setup();
-  const auth = doormanHono(t.d, { origin: ORIGIN, devOrigins: ["http://localhost:5173"], ip: cloudFrontViewerIp() });
+  const auth = doormanHono(t.d, { origin: ORIGIN, devOrigins: ["http://localhost:5173"], ip: cloudFrontViewerIp({ reachableOnlyThroughCloudFront: true }) });
   const a = new Hono<DoormanEnv>();
   a.route("/api/auth", auth.routes);
   a.use("/api/*", auth.authenticate);
@@ -141,24 +141,46 @@ describe("hono routes", () => {
 describe("cloudFrontViewerIp", () => {
   const req = (headers: Record<string, string>) =>
     ({ req: { header: (n: string) => headers[n.toLowerCase()] } }) as never;
-  test("reads the viewer address, IPv4 and IPv6", () => {
-    const ip = cloudFrontViewerIp();
-    assert.equal(ip(req({ "cloudfront-viewer-address": "192.0.2.1:443" })), "192.0.2.1");
-    assert.equal(ip(req({ "cloudfront-viewer-address": "2001:db8::1:443" })), "2001:db8::1");
-    assert.equal(ip(req({})), undefined);
+  const SECRET = "an-example-origin-secret-of-40-characters";
+
+  test("needs an origin secret of at least 32 characters, or the named opt-out", () => {
+    assert.throws(() => cloudFrontViewerIp(undefined as never), /originSecret/);
+    assert.throws(() => cloudFrontViewerIp({} as never), /originSecret/);
+    assert.throws(() => cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: "" } }), /32/);
+    assert.throws(() => cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: "short" } }), /32/);
   });
+
   test("with an origin secret, refuses requests that didn't come through the distribution", () => {
-    const ip = cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: "s3cret-example" } });
+    const ip = cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: SECRET } });
     const viewer = { "cloudfront-viewer-address": "192.0.2.1:443" };
     assert.equal(ip(req(viewer)), undefined);
     assert.equal(ip(req({ ...viewer, "x-origin-verify": "wrong" })), undefined);
-    assert.equal(ip(req({ ...viewer, "x-origin-verify": "s3cret-example" })), "192.0.2.1");
+    assert.equal(ip(req({ ...viewer, "x-origin-verify": SECRET })), "192.0.2.1");
+  });
+});
+
+describe("viewerKey", () => {
+  test("IPv4 with a port", () => {
+    assert.equal(viewerKey("198.51.100.17:443"), "198.51.100.17");
+    assert.equal(viewerKey("198.51.100.17"), undefined); // no port: refused, not truncated
+    assert.equal(viewerKey("300.1.1.1:443"), undefined);
+  });
+  test("IPv6 is grouped by /64", () => {
+    assert.equal(viewerKey("2001:db8:aa:bb:1:2:3:4:443"), "2001:db8:aa:bb::/64");
+    assert.equal(viewerKey("2001:db8:aa:bb:ffff::9:443"), "2001:db8:aa:bb::/64");
+    assert.equal(viewerKey("2001:0DB8::1:443"), "2001:db8:0:0::/64");
+    assert.equal(viewerKey("::ffff:192.0.2.1:443"), "192.0.2.1");
+  });
+  test("refuses anything else", () => {
+    for (const bad of [undefined, "", "nonsense", "2001:db8::1::2:443", "2001:db8:zz::1:443", "1:2:3:4:5:6:7:8:9:443"]) {
+      assert.equal(viewerKey(bad), undefined, String(bad));
+    }
   });
 });
 
 test("cookies use the __Host- prefix when secure", async () => {
   const t = setup();
-  const auth = doormanHono(t.d, { origin: ORIGIN, ip: cloudFrontViewerIp() });
+  const auth = doormanHono(t.d, { origin: ORIGIN, ip: cloudFrontViewerIp({ reachableOnlyThroughCloudFront: true }) });
   const a = new Hono<DoormanEnv>();
   a.route("/a", auth.routes);
   t.tick(31_000);
