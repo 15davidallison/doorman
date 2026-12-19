@@ -5,15 +5,41 @@
   "license": "MIT",
   "private": true,
   "type": "module",
-  "repository": { "type": "git", "url": "https://github.com/15davidallison/doorman" },
-  "exports": {
-    ".": "./src/index.ts",
-    "./hono": "./src/hono.ts",
-    "./dynamo": "./src/dynamo.ts",
-    "./client": "./src/client.ts",
-    "./react": "./src/react.ts"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/15davidallison/doorman"
   },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./hono": {
+      "types": "./dist/hono.d.ts",
+      "default": "./dist/hono.js"
+    },
+    "./dynamo": {
+      "types": "./dist/dynamo.d.ts",
+      "default": "./dist/dynamo.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "docs",
+    "CHANGELOG.md"
+  ],
   "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "lint": "biome lint --error-on-warnings .",
     "test": "node --test \"test/**/*.test.ts\""
@@ -25,10 +51,18 @@
     "react": "^18.0.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
-    "@aws-sdk/client-dynamodb": { "optional": true },
-    "@aws-sdk/lib-dynamodb": { "optional": true },
-    "hono": { "optional": true },
-    "react": { "optional": true }
+    "@aws-sdk/client-dynamodb": {
+      "optional": true
+    },
+    "@aws-sdk/lib-dynamodb": {
+      "optional": true
+    },
+    "hono": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "3.1189.0",
