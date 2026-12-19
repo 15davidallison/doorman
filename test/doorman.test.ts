@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { createDoorman, DoormanError, fixedCode, MemoryStore } from "../src/index.ts";
+import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, STRANGER, setup, signIn } from "./helpers.ts";
+
+const DAY = 86400_000;
+
+async function withOwnerAndStaff() {
+  const t = setup();
+  const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+  const owner = await t.d.addPerson(admin, { phone: OWNER, name: "Olive Owner", roles: ["owner"] });
+  const staff = await t.d.addPerson(admin, { phone: STAFF, name: "Sam Staff", roles: ["staff"] });
+  return { ...t, admin, ownerId: owner.id, staffId: staff.id };
+}
+
+describe("configuration", () => {
+  test("refuses a fixed-code provider without testSignIn", () => {
+    assert.throws(() => createDoorman({ store: new MemoryStore(), codes: fixedCode("123456"), roles: {} }), /fixed-code/);
+  });
+  test("admin is built in and can't be redefined", () => {
+    assert.throws(
+      () => createDoorman({ store: new MemoryStore(), codes: recordingProvider(), roles: { admin: [] } }),
+      /built in/,
+    );
+  });
+  test("refuses an admins entry that isn't a phone number", () => {
+    assert.throws(() => setup({ admins: ["not a number"] }), /admins/);
+  });
+});
+
+describe("sign-in", () => {
+  test("a configured admin signs in and gets every permission", async () => {
+    const { d, tick } = setup();
+    const { principal } = await signIn(d, ADMIN, tick);
+    assert.deepEqual(principal.roles, ["admin"]);
+    assert.ok(d.can(principal, "anything.at.all"));
+  });
+
+  test("a stranger gets the same answer and no text", async () => {
+    const codes = recordingProvider();
+    const { d } = setup({ codes });
+    assert.deepEqual(await d.startSignIn(STRANGER, IP), { ok: true });
+    assert.deepEqual(codes.sent, []);
+    assert.deepEqual(await d.checkSignIn(STRANGER, "424242", IP), { ok: false, error: "invalid_code" });
+  });
+
+  test("a team member gets a text and signs in with the provider's code", async () => {
+    const codes = recordingProvider("424242");
+    const { d, tick } = setup({ codes });
+    const admin = await d.checkSignIn(ADMIN, "424242", IP);
+    assert.ok(admin.ok);
+    await d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    tick(31_000);
+    assert.deepEqual(await d.startSignIn("(202) 555-0102", IP), { ok: true });
+    assert.deepEqual(codes.sent, [STAFF]);
+    assert.deepEqual(await d.checkSignIn(STAFF, "000000", IP), { ok: false, error: "invalid_code" });
+    const r = await d.checkSignIn(STAFF, "424242", IP);
+    assert.ok(r.ok);
+    assert.deepEqual(r.principal.roles, ["staff"]);
+  });
+
+  test("rejects a malformed number", async () => {
+    const { d } = setup();
+    assert.deepEqual(await d.startSignIn("12345", IP), { ok: false, error: "invalid_phone" });
+  });
+
+  test("one code per number per 30 seconds", async () => {
+    const { d, tick } = setup();
+    assert.ok((await d.startSignIn(ADMIN, IP)).ok);
+    assert.deepEqual(await d.startSignIn(ADMIN, IP), { ok: false, error: "rate_limited" });
+    tick(31_000);
+    assert.ok((await d.startSignIn(ADMIN, IP)).ok);
+  });
+
+  test("limits wrong guesses per number", async () => {
+    const { d } = setup();
+    for (let i = 0; i < 10; i++) assert.equal((await d.checkSignIn(ADMIN, "000000", IP)).ok, false);
+    assert.deepEqual(await d.checkSignIn(ADMIN, "123456", IP), { ok: false, error: "rate_limited" });
+  });
+
+  test("stops texting at the daily cap, with the same answer for everyone", async () => {
+    const codes = recordingProvider("424242");
+    const { d, tick } = setup({ codes, limits: { textsPerDay: 1 } });
+    const admin = await d.checkSignIn(ADMIN, "424242", IP);
+    assert.ok(admin.ok);
+    await d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    assert.ok((await d.startSignIn(STAFF, IP)).ok);
+    tick(31_000);
+    assert.deepEqual(await d.startSignIn(STAFF, IP), { ok: false, error: "unavailable" });
+    assert.deepEqual(await d.startSignIn(STRANGER, IP), { ok: false, error: "unavailable" });
+    assert.deepEqual(codes.sent, [STAFF]);
+  });
+
+  test("logs mask phone numbers", async () => {
+    const { d, events } = setup();
+    await d.startSignIn(STRANGER, IP);
+    assert.ok(!JSON.stringify(events).includes("5550199"));
+    assert.ok(JSON.stringify(events).includes("…0199"));
+  });
+});
+
+describe("sessions", () => {
+  test("a session survives regular use and ends after 30 idle days", async () => {
+    const { d, tick } = setup();
+    const { session } = await signIn(d, ADMIN, tick);
+    for (let i = 0; i < 10; i++) {
+      tick(20 * DAY);
+      assert.ok(await d.session(session.id), `still signed in after ${(i + 1) * 20} days of use`);
+    }
+    tick(31 * DAY);
+    assert.equal(await d.session(session.id), null);
+  });
+
+  test("a person signs in again after a year, however often they use it", async () => {
+    const { d, tick } = setup();
+    const { session } = await signIn(d, ADMIN, tick);
+    for (let i = 0; i < 18; i++) {
+      tick(20 * DAY);
+      assert.ok(await d.session(session.id));
+    }
+    tick(10 * DAY); // 370 days
+    assert.equal(await d.session(session.id), null);
+  });
+
+  test("renewal is written at most hourly and tells the app to refresh the cookie", async () => {
+    const { d, tick } = setup();
+    const { session } = await signIn(d, ADMIN, tick);
+    assert.equal((await d.session(session.id))?.renewed, undefined);
+    tick(2 * 3600_000);
+    assert.equal((await d.session(session.id))?.renewed?.maxAgeS, 30 * 86400);
+  });
+
+  test("signing out ends that session only", async () => {
+    const { d, tick } = setup();
+    const a = await signIn(d, ADMIN, tick);
+    const b = await signIn(d, ADMIN, tick);
+    await d.signOut(a.session.id);
+    assert.equal(await d.session(a.session.id), null);
+    assert.ok(await d.session(b.session.id));
+  });
+
+  test("roles are read fresh on every request", async () => {
+    const t = await withOwnerAndStaff();
+    const { session } = await signIn(t.d, STAFF, t.tick);
+    await t.d.updateMember(t.admin, t.staffId, { roles: ["owner"] });
+    assert.deepEqual((await t.d.session(session.id))?.principal.roles, ["owner"]);
+  });
+
+  test("unknown and oversized session ids are refused", async () => {
+    const { d } = setup();
+    assert.equal(await d.session(undefined), null);
+    assert.equal(await d.session("nope"), null);
+    assert.equal(await d.session("x".repeat(500)), null);
+  });
+});
+
+describe("team", () => {
+  test("an owner manages staff but can't grant rights they don't hold", async () => {
+    const t = await withOwnerAndStaff();
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    await t.d.updateMember(owner, t.staffId, { name: "Samantha" });
+    await assert.rejects(t.d.addPerson(owner, { phone: STRANGER, name: "X", roles: ["admin"] }), { code: "invalid" });
+    const d2 = createDoorman({
+      store: t.store,
+      codes: fixedCode("123456"),
+      testSignIn: true,
+      roles: { ...ROLES, auditor: ["audit.read"] },
+      admins: [ADMIN],
+      now: () => t.clock.now,
+    });
+    await assert.rejects(d2.addPerson(owner, { phone: STRANGER, name: "X", roles: ["auditor"] }), { code: "forbidden" });
+  });
+
+  test("an owner can't change or remove the admin or themselves", async () => {
+    const t = await withOwnerAndStaff();
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    await assert.rejects(t.d.removeMember(owner, t.admin.id), { code: "forbidden" });
+    await assert.rejects(t.d.removeMember(owner, owner.id), { code: "forbidden" });
+    const team = await t.d.listTeam(owner);
+    assert.deepEqual(
+      team.map((m) => [m.name, m.editable]),
+      [
+        ["Admin", false],
+        ["Olive Owner", false],
+        ["Sam Staff", true],
+      ],
+    );
+    assert.equal(team.find((m) => m.name === "Sam Staff")?.phone, "…0102");
+  });
+
+  test("staff can't see or manage the team", async () => {
+    const t = await withOwnerAndStaff();
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    await assert.rejects(t.d.listTeam(staff), DoormanError);
+    await assert.rejects(t.d.listTeam(null), { code: "forbidden" });
+  });
+
+  test("a number can be on the team once", async () => {
+    const t = await withOwnerAndStaff();
+    await assert.rejects(t.d.addPerson(t.admin, { phone: STAFF, name: "Again", roles: ["staff"] }), { code: "conflict" });
+    await assert.rejects(t.d.addPerson(t.admin, { phone: ADMIN, name: "Again", roles: ["staff"] }), { code: "conflict" });
+  });
+
+  test("removing someone ends their sessions at once, and they get no more texts", async () => {
+    const t = await withOwnerAndStaff();
+    const { session } = await signIn(t.d, STAFF, t.tick);
+    await t.d.removeMember(t.admin, t.staffId);
+    assert.equal(await t.d.session(session.id), null);
+    t.tick(31_000);
+    assert.deepEqual(await t.d.checkSignIn(STAFF, "123456", IP), { ok: false, error: "invalid_code" });
+  });
+
+  test("sign out everywhere ends every existing session but not later ones", async () => {
+    const t = await withOwnerAndStaff();
+    const a = await signIn(t.d, STAFF, t.tick);
+    const b = await signIn(t.d, STAFF, t.tick);
+    t.tick(1);
+    await t.d.signOutEverywhere(t.admin, t.staffId);
+    assert.equal(await t.d.session(a.session.id), null);
+    assert.equal(await t.d.session(b.session.id), null);
+    t.tick(1);
+    const c = await signIn(t.d, STAFF, t.tick);
+    assert.ok(await t.d.session(c.session.id));
+  });
+
+  test("names are checked", async () => {
+    const t = await withOwnerAndStaff();
+    await assert.rejects(t.d.addPerson(t.admin, { phone: STRANGER, name: " ", roles: ["staff"] }), { code: "invalid" });
+    await assert.rejects(t.d.addPerson(t.admin, { phone: STRANGER, name: "a\u0007b", roles: ["staff"] }), { code: "invalid" });
+  });
+});
+
+describe("device pairing", () => {
+  test("a manager approves a device, which gets its own long-lived session", async () => {
+    const t = await withOwnerAndStaff();
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    const pair = await t.d.startPairing(IP);
+    assert.match(pair.code, /^[2-9A-HJKMNP-Z]{4}-[2-9A-HJKMNP-Z]{4}$/);
+    assert.deepEqual(await t.d.pairingStatus(pair.code, pair.token), { status: "pending" });
+    await t.d.approvePairing(owner, pair.code.toLowerCase(), { name: "Shop tablet", roles: ["tablet"] });
+    const s = await t.d.pairingStatus(pair.code, pair.token);
+    assert.equal(s.status, "approved");
+    if (s.status !== "approved") return;
+    assert.equal(s.principal.kind, "device");
+    assert.deepEqual(await t.d.pairingStatus(pair.code, pair.token), { status: "expired" }); // one session only
+    // used weekly, never signed out (devices have no one-year limit)
+    for (let i = 0; i < 60; i++) {
+      t.tick(7 * DAY);
+      assert.ok(await t.d.session(s.session.id), `week ${i + 1}`);
+    }
+  });
+
+  test("the code alone isn't enough to collect the session", async () => {
+    const t = await withOwnerAndStaff();
+    const pair = await t.d.startPairing(IP);
+    await t.d.approvePairing(t.admin, pair.code, { name: "Tablet", roles: ["tablet"] });
+    assert.deepEqual(await t.d.pairingStatus(pair.code, "guessed"), { status: "expired" });
+  });
+
+  test("codes expire after ten minutes", async () => {
+    const t = await withOwnerAndStaff();
+    const pair = await t.d.startPairing(IP);
+    t.tick(601_000);
+    await assert.rejects(t.d.approvePairing(t.admin, pair.code, { name: "Tablet", roles: ["tablet"] }), { code: "not_found" });
+  });
+
+  test("staff can't pair devices", async () => {
+    const t = await withOwnerAndStaff();
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    const pair = await t.d.startPairing(IP);
+    await assert.rejects(t.d.approvePairing(staff, pair.code, { name: "Tablet", roles: ["tablet"] }), { code: "forbidden" });
+  });
+});
+
+describe("test principals", () => {
+  test("an API key signs in as the test principal until it's removed", async () => {
+    const t = await withOwnerAndStaff();
+    const { principal, key } = await t.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
+    assert.match(key, /^doorman_test_/);
+    assert.equal((await t.d.apiKey(key))?.id, principal.id);
+    assert.equal(await t.d.apiKey("doorman_test_wrong"), null);
+    await t.d.removeMember(t.admin, principal.id);
+    assert.equal(await t.d.apiKey(key), null);
+  });
+
+  test("don't exist without testSignIn", async () => {
+    const store = new MemoryStore();
+    const d = createDoorman({ store, codes: recordingProvider(), roles: ROLES });
+    await assert.rejects(d.createTestPrincipal({ name: "CI", roles: ["staff"] }), { code: "forbidden" });
+    // even a key planted in the table is ignored
+    const dev = createDoorman({ store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES });
+    const { key } = await dev.createTestPrincipal({ name: "CI", roles: ["staff"] });
+    assert.equal(await d.apiKey(key), null);
+  });
+});
+
+test("sign-in answers take the same minimum time for strangers and the team", async () => {
+  const { d } = setup({ minSignInMs: 150 });
+  for (const phone of [STRANGER, ADMIN]) {
+    const t0 = performance.now();
+    await d.startSignIn(phone, IP);
+    assert.ok(performance.now() - t0 >= 145, phone);
+  }
+});

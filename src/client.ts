@@ -1,0 +1,78 @@
+// Browser side: thin fetch wrappers over the routes in hono.ts. No UI: apps draw their own screens.
+
+import type { PrincipalKind, TeamMember } from "./doorman.ts";
+
+export interface SignedIn {
+  id: string;
+  kind: PrincipalKind;
+  name: string;
+  roles: string[];
+  permissions: string[];
+}
+
+/** A refused call. `error` is the API's code, e.g. "invalid_code", "rate_limited", "forbidden". */
+export class DoormanRequestError extends Error {
+  readonly status: number;
+  readonly error: string;
+  constructor(status: number, error: string, message?: string) {
+    super(message ?? error);
+    this.name = "DoormanRequestError";
+    this.status = status;
+    this.error = error;
+  }
+}
+
+export type DoormanClient = ReturnType<typeof doormanClient>;
+
+/** `base` is where the app mounted the routes, e.g. "/api/auth". */
+export function doormanClient(base: string, http: typeof fetch = (...a) => fetch(...a)) {
+  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const r = await http(`${base}${path}`, {
+      method,
+      credentials: "same-origin",
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!r.ok) throw new DoormanRequestError(r.status, String(data.error ?? "error"), data.message as string | undefined);
+    return data as T;
+  }
+  const enc = encodeURIComponent;
+
+  return {
+    /** The signed-in principal, or null. */
+    async me(): Promise<SignedIn | null> {
+      try {
+        return (await call<{ principal: SignedIn }>("GET", "/me")).principal;
+      } catch (e) {
+        if (e instanceof DoormanRequestError && e.status === 401) return null;
+        throw e;
+      }
+    },
+    start: (phone: string) => call<{ ok: true }>("POST", "/start", { phone }),
+    check: async (phone: string, code: string) =>
+      (await call<{ principal: SignedIn }>("POST", "/check", { phone, code })).principal,
+    signOut: () => call<{ ok: true }>("POST", "/sign-out"),
+
+    team: {
+      list: async () => (await call<{ team: TeamMember[] }>("GET", "/team")).team,
+      add: async (input: { phone: string; name: string; roles: string[] }) =>
+        (await call<{ member: TeamMember }>("POST", "/team", input)).member,
+      update: async (id: string, input: { name?: string; roles?: string[] }) =>
+        (await call<{ member: TeamMember }>("PATCH", `/team/${enc(id)}`, input)).member,
+      remove: (id: string) => call<{ ok: true }>("DELETE", `/team/${enc(id)}`),
+      signOutEverywhere: (id: string) => call<{ ok: true }>("POST", `/team/${enc(id)}/sign-out`),
+    },
+
+    pair: {
+      /** Device side: a code to show to a manager. */
+      start: () => call<{ code: string; expiresInS: number }>("POST", "/pair"),
+      /** Device side: poll every few seconds until "approved" (now signed in) or "expired". */
+      status: (code: string) =>
+        call<{ status: "pending" | "expired" | "approved"; principal?: SignedIn }>("GET", `/pair/${enc(code)}`),
+      /** Manager side. */
+      approve: async (code: string, input: { name: string; roles: string[] }) =>
+        (await call<{ member: TeamMember }>("POST", `/pair/${enc(code)}/approve`, input)).member,
+    },
+  };
+}

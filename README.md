@@ -1,0 +1,224 @@
+# doorman
+
+Phone sign-in, roles and team management for web apps on AWS, deployed **inside each app** rather than run as a
+shared service.
+
+- **Sign in with a texted code.** [Twilio Verify](https://www.twilio.com/docs/verify/api) makes, sends and checks
+  the codes; doorman never sees a real one. Only people on the team get a text. Every other number gets the same
+  answer and no text, so a stranger costs nothing and the answer doesn't reveal who's on the team.
+- **Roles you define, checked on every request.** An app declares its roles and what each may do. Removing someone or
+  changing their role takes effect on their next request.
+- **Team management in your own screens.** Owners add, edit and remove people, pair devices and sign people out
+  everywhere through a small API. doorman draws no UI: you get React hooks and build the screens to match your app.
+- **Devices.** A shared tablet pairs from a signed-in manager's phone and stays signed in while it's in use.
+- **Test principals.** Revocable API keys for test runners, available only when you turn test sign-in on.
+- **Your data stays in your app.** One DynamoDB table per app, in the app's own AWS account. There's no central
+  server, so one app's outage or departure doesn't affect another.
+
+doorman is written for [SST](https://sst.dev) v4 apps with a [Hono](https://hono.dev) API, and ships TypeScript
+source. It's versioned by git tag; see [CHANGELOG.md](CHANGELOG.md).
+
+## Install
+
+```
+npm i --save-exact github:15davidallison/doorman#v0.1.0
+```
+
+Commit your lockfile: it pins the exact commit. Set `"allowImportingTsExtensions": true` in your `tsconfig.json`: the package ships TypeScript source and your
+typecheck reads it. Install the peer dependencies for the entry points you use: `hono` for `doorman/hono`,
+`@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` for `doorman/dynamo`, `react` for `doorman/react`.
+
+| Entry point | What it holds |
+|---|---|
+| `doorman` | `createDoorman`, code providers, phone parsing, `MemoryStore` |
+| `doorman/hono` | The routes to mount, plus `authenticate`, `requirePermission`, `sameOrigin` middleware |
+| `doorman/dynamo` | `DynamoStore` and `doormanTable` (the table's shape for SST) |
+| `doorman/client` | Browser fetch wrappers |
+| `doorman/react` | `useDoorman`, `useSignIn`, `useTeam` |
+
+## Quickstart
+
+**1. The table and secrets** (`sst.config.ts`):
+
+```ts
+const { doormanTable } = await import("doorman/dynamo");
+
+const auth = new sst.aws.Dynamo("Doorman", {
+  ...doormanTable,
+  transform: { table: { pointInTimeRecovery: { enabled: true } } },
+});
+const twilioKeySid = new sst.Secret("TwilioApiKeySid");
+const twilioKeySecret = new sst.Secret("TwilioApiKeySecret");
+const twilioService = new sst.Secret("TwilioVerifyServiceSid");
+const admins = new sst.Secret("DoormanAdmins"); // comma-separated phone numbers
+const originSecret = new sst.Secret("OriginVerify"); // random, 32+ characters; your CloudFront distribution sends it
+
+new sst.aws.Function("Api", {
+  handler: "api/lambda.handler",
+  link: [auth, twilioKeySid, twilioKeySecret, twilioService, admins, originSecret],
+});
+```
+
+Serve the API through CloudFront, and have the distribution add the `OriginVerify` value as a custom origin header
+(here `x-origin-verify`). Set the secrets per stage with `sst secret set <Name> --stage <stage>`.
+
+**2. The API** (Hono):
+
+```ts
+import { Hono } from "hono";
+import { Resource } from "sst";
+import { createDoorman, twilioVerify } from "doorman";
+import { DynamoStore } from "doorman/dynamo";
+import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "doorman/hono";
+
+const doorman = createDoorman({
+  store: new DynamoStore(Resource.Doorman.name),
+  codes: twilioVerify({
+    apiKeySid: Resource.TwilioApiKeySid.value,
+    apiKeySecret: Resource.TwilioApiKeySecret.value,
+    serviceSid: Resource.TwilioVerifyServiceSid.value,
+  }),
+  roles: {
+    owner: ["doorman.team", "menu.edit", "orders.refund"],
+    staff: ["menu.edit"],
+    tablet: ["orders.view"],
+  },
+  admins: (Resource.DoormanAdmins.value ?? "").split(",").filter(Boolean),
+});
+
+const auth = doormanHono(doorman, {
+  origin: "https://app.example.com",
+  ip: cloudFrontViewerIp({ originSecret: { header: "x-origin-verify", value: Resource.OriginVerify.value } }),
+});
+
+const app = new Hono<DoormanEnv>();
+app.route("/api/auth", auth.routes);
+app.use("/api/*", auth.authenticate, auth.sameOrigin);
+app.post("/api/menu", auth.requirePermission("menu.edit"), async (c) => {
+  // c.get("principal") is the signed-in principal, with current roles and permissions
+  return c.json({ ok: true });
+});
+```
+
+**3. The screens** (React):
+
+```tsx
+import { doormanClient } from "doorman/client";
+import { useDoorman, useSignIn } from "doorman/react";
+
+const client = doormanClient("/api/auth");
+
+function App() {
+  const { principal, setPrincipal, can } = useDoorman(client);
+  if (principal === undefined) return null;
+  if (!principal) return <SignIn onSignedIn={setPrincipal} />;
+  return <Menu editable={can("menu.edit")} />;
+}
+
+function SignIn({ onSignedIn }) {
+  const s = useSignIn(client, onSignedIn);
+  // Render a phone form that calls s.start(phone) on submit, then a code form that calls s.check(code) on submit.
+  // s.error is "invalid_phone", "invalid_code", "rate_limited", "unavailable", "bad_request" or "network".
+}
+```
+
+`useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere and
+approve-pairing calls.
+
+## Roles and permissions
+
+- An app's roles map role names to permission strings. `"*"` means every permission.
+- **`admin` is built in** and grants everything. It can't be granted through the API: admins are the phone numbers
+  in the `admins` option. Removing a number from configuration revokes it completely: its sessions end, it can't
+  sign in, and the number can be added again as an ordinary member.
+- **`doorman.team`** lets someone see the team, add and change people, and pair devices.
+- **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
+  can change or remove themselves, an admin, or anyone with permissions they don't have.
+
+## Sessions
+
+| | Signed out after | Notes |
+|---|---|---|
+| People | 30 days without use, or 1 year after signing in | Each use restarts the 30 days |
+| Devices | 30 days without use | No yearly limit: a tablet used weekly stays signed in |
+
+Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOnly`, `Secure`, `SameSite=Lax`,
+`__Host-` cookie; only a hash is stored. Every request reads the principal's current roles. Removing a member, or
+**sign out everywhere**, ends their sessions immediately.
+
+## Device pairing
+
+1. The device calls `POST /pair` and shows the code (e.g. `K7RM-2QXD`, valid 10 minutes). A private token goes into
+   an `HttpOnly` cookie on the device.
+2. A signed-in member with `doorman.team` enters the code and picks the device's name and roles
+   (`POST /pair/:code/approve`).
+3. The device polls `GET /pair/:code`. Once approved, it gets its own session. The code works once, and only with
+   the device's token.
+
+## Local development and tests
+
+Test sign-in is off unless you turn it on with `testSignIn: true`. Turn it on only where nobody else can reach the
+app, such as your own personal development stage, deciding from an explicit list so any other stage stays off:
+
+```ts
+const testSignIn = ["dev-alex"].includes(Resource.App.stage); // your own stage, never a shared one
+
+createDoorman({
+  // ...
+  testSignIn,
+  codes: testSignIn ? fixedCode(Resource.DevSignInCode.value) : twilioVerify({ /* ... */ }),
+});
+```
+
+With `testSignIn`:
+
+- `fixedCode(code)` accepts your chosen code (6–10 digits) for every number on the team and sends nothing.
+- `createTestPrincipal({ name, roles })` returns an API key (`doorman_test_…`) once, for test runners. Send it as
+  `Authorization: Bearer <key>`. Keys are stored hashed and revoked by removing the principal.
+- `doormanHono` accepts `devOrigins` (e.g. `http://localhost:5173`) and `secureCookie: false` for plain http.
+
+Without it, all of these are refused.
+
+## Deployment requirements
+
+- **A trusted client address.** `doormanHono` needs an `ip` function that reads an address your infrastructure sets
+  and clients can't. With CloudFront, use `cloudFrontViewerIp` with an origin secret (as in the Quickstart), or with
+  `reachableOnlyThroughCloudFront: true` when the function can't be reached any other way (for example a function
+  URL with IAM auth and origin access control). Requests without a trusted address are refused.
+- **Your own origin.** Pass the app's public origin as `origin`; state-changing requests from other origins are refused.
+- **Twilio protections.** Turn on Fraud Guard and limit Geo Permissions to the countries you serve.
+- **A code provider that limits attempts per code.** doorman leaves wrong-guess limits per code to the provider.
+  `twilioVerify` does this. A custom `CodeProvider` must do it too.
+
+Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answers are the same, and take the same
+time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
+`signin.failed`, `team.changed`, …) with phone numbers masked.
+
+Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
+
+## Storage
+
+One table per app, shaped like `doormanTable` (`pk`, `sk`, TTL on `expires`). The item layout is in
+[docs/schema.md](docs/schema.md). It's the same for every app, so one doorman release reads them all.
+
+## Twilio setup
+
+1. A Twilio account, optionally with a [subaccount](https://www.twilio.com/docs/iam/api/subaccounts) per app or
+   client, so usage is reported separately.
+2. A Verify service (code length 6), with Fraud Guard on and Geo Permissions limited to your countries.
+3. An API key for the server (not the account's auth token), stored as secrets.
+
+Recipients must consent to receive codes under [Twilio's Messaging Policy](https://www.twilio.com/en-us/legal/messaging-policy).
+
+## Development
+
+```
+npm ci
+npm test        # node --test, no AWS or Twilio needed
+npm run typecheck
+npm run lint
+```
+
+## License
+
+MIT
