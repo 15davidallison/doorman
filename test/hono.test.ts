@@ -125,4 +125,15 @@ describe("hono routes", () => {
     assert.equal((await a.call("POST", "/api/hot", undefined, { authorization: `Bearer ${key}` })).status, 200);
     assert.equal((await a.call("POST", "/api/hot", undefined, { authorization: "Bearer doorman_test_x" })).status, 401);
   });
+
+  test("without CloudFront, a client-set X-Forwarded-For doesn't dodge the per-IP limit", async () => {
+    const a = app();
+    let last = 0;
+    for (let i = 0; i < 31; i++) {
+      const phone = `+120255501${String(i).padStart(2, "0")}`;
+      const r = await a.call("POST", "/api/auth/start", { phone }, { "cloudfront-viewer-address": "", "x-forwarded-for": `203.0.113.${i}` });
+      last = r.status;
+    }
+    assert.equal(last, 429);
+  });
 });

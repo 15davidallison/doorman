@@ -5,7 +5,7 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 
 | `pk` | `sk` | Attributes | Expires |
 |---|---|---|---|
-| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`? | never |
+| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never |
 | `PHONE` | E.164 number | `principalId` | never |
 | `SESSION` | SHA-256 of the session ID (base64url) | `principalId`, `createdAt`, `seenAt`, `maxAt`? | idle timeout |
 | `KEY` | SHA-256 of a test API key | `principalId`, `createdAt` | never |
@@ -16,7 +16,13 @@ Times other than `expires` are epoch milliseconds.
 
 - A session is valid while its item is live, `maxAt` hasn't passed, its principal exists, and it was created after
   the principal's `signedOutAt`.
-- `PHONE` items make a number unique within an app (conditional put).
+- `PHONE` items make a number unique within an app (conditional put). A principal is saved before its `PHONE` link
+  and the link is deleted before the principal, so a failure between the two writes never leaves a link to nothing.
+  A link whose principal is gone (or is a revoked admin) is treated as absent and replaced.
+- `viaAdmins` marks a principal created by a configured admin's first sign-in. It's ignored, as if absent, while its
+  number isn't in `admins`.
+- Pairing approval and collection are conditional writes (`principalId` must be absent to approve; collecting is a
+  conditional delete), so one code yields one device and one session.
 - The `admin` role is never stored: it comes from configuration, so `roles` lists only the app's own roles.
 
 ## Changing the schema

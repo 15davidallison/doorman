@@ -129,7 +129,8 @@ approve-pairing calls.
 
 - An app's roles map role names to permission strings. `"*"` means every permission.
 - **`admin` is built in** and grants everything. It can't be granted through the API: admins are the phone numbers
-  in the `admins` option, so removing a number from configuration revokes it.
+  in the `admins` option. Removing a number from configuration revokes it completely: its sessions end, it can't
+  sign in, and the number can be added again as an ordinary member.
 - **`doorman.team`** lets someone see the team, add and change people, and pair devices.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
   can change or remove themselves, an admin, or anyone with permissions they don't have.
@@ -164,9 +165,15 @@ everywhere**, ends their sessions immediately.
 
 ## Limits and abuse controls
 
-- One code per number per 30 seconds and 5 per hour; 30 requests per IP per hour.
-- 10 code checks per number per 15 minutes; 60 per IP per hour.
-- A daily cap on texts (`textsPerDay`, default 50). Twilio's own rate limits and Fraud Guard apply on top. Restrict
+- Per IP: 30 code requests and 60 code checks per hour.
+- Per number *and* IP: one code per 30 seconds and 5 per hour; 10 checks per 15 minutes. Someone who knows a
+  member's number can't use up that member's limits from their own address. Each number also has a ceiling of 20
+  codes a day across all addresses, to bound cost.
+- The IP address comes from CloudFront's `CloudFront-Viewer-Address` header. Without CloudFront in front, pass
+  `ip` to `doormanHono` (from a header only your proxy can set). Otherwise every caller shares one address and the
+  per-IP limits act as global ones. The client-controlled `X-Forwarded-For` is never used by default.
+- A daily cap on texts (`textsPerDay`, default 50), enforced atomically. A failed send doesn't count. Twilio's own
+  rate limits and Fraud Guard apply on top; wrong guesses also count toward Twilio's attempts on that code. Restrict
   your Verify service to the countries you serve.
 - Sign-in calls take a minimum time (`minSignInMs`, default 800 ms plus jitter), so a stranger's number doesn't
   answer faster than a team member's.

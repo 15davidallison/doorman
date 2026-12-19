@@ -14,17 +14,17 @@ export interface DoormanHonoOptions {
   /** Set false only for local development over plain http. Always true in production. */
   secureCookie?: boolean;
   /**
-   * The caller's IP address, for rate limits. Default: CloudFront-Viewer-Address, then the first X-Forwarded-For
-   * entry. Behind a proxy that passes X-Forwarded-For through from the client, supply your own.
+   * The caller's IP address, for rate limits. Default: from CloudFront-Viewer-Address, which CloudFront sets from the
+   * connection itself. Without CloudFront in front, supply your own (from a header only your proxy can set):
+   * otherwise every caller shares one "unknown" address, so the per-IP limits act as one global limit. The client
+   * controls X-Forwarded-For's first entry, so it's never used by default.
    */
   ip?: (c: Context) => string;
 }
 
 const viewerAddress = (h: string | undefined) => h?.slice(0, h.lastIndexOf(":")) || undefined;
 
-const defaultIp = (c: Context) =>
-  viewerAddress(c.req.header("cloudfront-viewer-address")) ??
-  (c.req.header("x-forwarded-for")?.split(",")[0].trim() || "unknown");
+const defaultIp = (c: Context) => viewerAddress(c.req.header("cloudfront-viewer-address")) ?? "unknown";
 
 const STATUS = { invalid_phone: 400, invalid_code: 400, rate_limited: 429, unavailable: 503 } as const;
 

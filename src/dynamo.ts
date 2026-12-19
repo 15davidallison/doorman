@@ -1,6 +1,6 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from "@aws-sdk/lib-dynamodb";
-import { type Item, isLive, type Store } from "./store.ts";
+import { type Condition, type Item, isLive, type Store } from "./store.ts";
 
 /**
  * The table doorman expects, as arguments for SST's `sst.aws.Dynamo`. Every app uses this same shape, so one release
@@ -16,14 +16,36 @@ export const doormanTable = {
 
 const conditionFailed = (e: unknown) => (e as Error).name === "ConditionalCheckFailedException";
 
+/** The item must exist and be unexpired (TTL deletes lazily), and `cond` must hold. */
+function condition(cond: Condition | undefined, nowS: number) {
+  const names: Record<string, string> = { "#exp": "expires" };
+  const values: Record<string, unknown> = { ":now": nowS };
+  let expr = "attribute_exists(pk) AND (attribute_not_exists(#exp) OR #exp >= :now)";
+  if (cond && "has" in cond) {
+    names["#c"] = cond.has;
+    expr += " AND attribute_exists(#c)";
+  } else if (cond && "lacks" in cond) {
+    names["#c"] = cond.lacks;
+    expr += " AND attribute_not_exists(#c)";
+  } else if (cond && "equals" in cond) {
+    names["#c"] = cond.equals.field;
+    values[":c"] = cond.equals.value;
+    expr += " AND #c = :c";
+  }
+  return { names, values, expr };
+}
+
+/** The one method of the DynamoDB document client this store uses (injectable for tests). */
+export type DocumentClient = Pick<DynamoDBDocumentClient, "send">;
+
 /** The production store: one DynamoDB table shaped like `doormanTable`. */
 export class DynamoStore implements Store {
-  private db: DynamoDBDocumentClient;
+  private db: DocumentClient;
   private table: string;
 
-  constructor(table: string, client: DynamoDBClient = new DynamoDBClient({})) {
+  constructor(table: string, db?: DocumentClient) {
     this.table = table;
-    this.db = DynamoDBDocumentClient.from(client, { marshallOptions: { removeUndefinedValues: true } });
+    this.db = db ?? DynamoDBDocumentClient.from(new DynamoDBClient({}), { marshallOptions: { removeUndefinedValues: true } });
   }
 
   async get(pk: string, sk: string) {
@@ -52,12 +74,15 @@ export class DynamoStore implements Store {
     }
   }
 
-  async update(pk: string, sk: string, fields: Record<string, unknown>) {
-    const names: Record<string, string> = {};
-    const values: Record<string, unknown> = { ":now": Math.floor(Date.now() / 1000) };
+  async update(pk: string, sk: string, fields: Record<string, unknown>, cond?: Condition) {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) throw new Error("update: no fields");
+    const c = condition(cond, Math.floor(Date.now() / 1000));
+    const names: Record<string, string> = { ...c.names };
+    const values: Record<string, unknown> = { ...c.values };
     const set: string[] = [];
     const remove: string[] = [];
-    Object.entries(fields).forEach(([k, v], i) => {
+    entries.forEach(([k, v], i) => {
       names[`#f${i}`] = k;
       if (v === undefined) remove.push(`#f${i}`);
       else {
@@ -73,9 +98,9 @@ export class DynamoStore implements Store {
           UpdateExpression: [set.length && `SET ${set.join(", ")}`, remove.length && `REMOVE ${remove.join(", ")}`]
             .filter(Boolean)
             .join(" "),
-          ExpressionAttributeNames: { ...names, "#exp": "expires" },
+          ExpressionAttributeNames: names,
           ExpressionAttributeValues: values,
-          ConditionExpression: "attribute_exists(pk) AND (attribute_not_exists(#exp) OR #exp >= :now)",
+          ConditionExpression: c.expr,
         }),
       );
       return true;
@@ -85,8 +110,24 @@ export class DynamoStore implements Store {
     }
   }
 
-  async delete(pk: string, sk: string) {
-    await this.db.send(new DeleteCommand({ TableName: this.table, Key: { pk, sk } }));
+  async delete(pk: string, sk: string, cond?: Condition) {
+    const c = condition(cond, Math.floor(Date.now() / 1000));
+    try {
+      const r = await this.db.send(
+        new DeleteCommand({
+          TableName: this.table,
+          Key: { pk, sk },
+          ConditionExpression: c.expr,
+          ExpressionAttributeNames: c.names,
+          ExpressionAttributeValues: c.values,
+          ReturnValues: "ALL_OLD",
+        }),
+      );
+      return r.Attributes as Item | undefined;
+    } catch (e) {
+      if (conditionFailed(e)) return undefined;
+      throw e;
+    }
   }
 
   async query(pk: string) {

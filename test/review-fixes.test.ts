@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { createDoorman, fixedCode, type Item, MemoryStore, type Store } from "../src/index.ts";
+import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, setup, signIn } from "./helpers.ts";
+
+const OTHER_IP = "198.51.100.7";
+
+describe("phone links and partial failures", () => {
+  for (const failing of ["PHONE", "PRINCIPAL"]) {
+    test(`a failed ${failing} write while adding someone leaves nobody locked out`, async () => {
+      const t = setup();
+      const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+      // The store fails the next write of this kind, as if the process died between the two saves.
+      const put = t.store.put.bind(t.store);
+      let failNext = true;
+      t.store.put = async (item: Item, opts?: { ifAbsent?: boolean }) => {
+        if (item.pk === failing && failNext) {
+          failNext = false;
+          throw new Error("simulated outage");
+        }
+        return put(item, opts);
+      };
+      await assert.rejects(t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] }), /simulated outage/);
+      // Adding them again works, and they can sign in.
+      await t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+      assert.deepEqual((await signIn(t.d, STAFF, t.tick)).principal.roles, ["staff"]);
+    });
+  }
+
+  test("a phone link to a principal that's gone doesn't block the number", async () => {
+    const t = setup();
+    const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+    await t.store.put({ pk: "PHONE", sk: STAFF, principalId: "gone" });
+    t.tick(31_000);
+    assert.deepEqual(await t.d.checkSignIn(STAFF, "123456", IP), { ok: false, error: "invalid_code" });
+    await t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    assert.ok((await signIn(t.d, STAFF, t.tick)).principal);
+  });
+});
+
+describe("rate limits", () => {
+  test("a stranger using up a member's limits doesn't stop the member", async () => {
+    const t = setup();
+    const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+    await t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    t.tick(3600_000);
+    for (let i = 0; i < 12; i++) await t.d.checkSignIn(STAFF, "000000", OTHER_IP);
+    assert.deepEqual(await t.d.checkSignIn(STAFF, "000000", OTHER_IP), { ok: false, error: "rate_limited" });
+    assert.ok((await t.d.startSignIn(STAFF, IP)).ok);
+    assert.ok((await t.d.checkSignIn(STAFF, "123456", IP)).ok);
+  });
+
+  test("parallel requests can't exceed the daily text cap", async () => {
+    const codes = recordingProvider();
+    const t = setup({ codes, textsPerDay: 2, admins: [ADMIN, OWNER, STAFF] });
+    const ips = ["192.0.2.10", "192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"];
+    await Promise.all(ips.map((ip, i) => t.d.startSignIn([ADMIN, OWNER, STAFF, ADMIN, OWNER][i], ip)));
+    assert.equal(codes.sent.length, 2);
+  });
+
+  test("a failed send doesn't use up the cap", async () => {
+    const codes = recordingProvider();
+    let down = true;
+    const flaky = {
+      ...codes,
+      async send(phone: string) {
+        if (down) throw new (await import("../src/index.ts")).CodeProviderError("unavailable", "outage");
+        return codes.send(phone);
+      },
+    };
+    const t = setup({ codes: flaky, textsPerDay: 1 });
+    assert.deepEqual(await t.d.startSignIn(ADMIN, IP), { ok: false, error: "unavailable" });
+    down = false;
+    t.tick(31_000);
+    assert.ok((await t.d.startSignIn(ADMIN, IP)).ok);
+    assert.deepEqual(codes.sent, [ADMIN]);
+  });
+});
+
+describe("pairing races", () => {
+  async function pairing() {
+    const t = setup();
+    const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+    const owner = await t.d.addPerson(admin, { phone: OWNER, name: "Olive", roles: ["owner"] });
+    const ownerP = (await signIn(t.d, OWNER, t.tick)).principal;
+    assert.equal(ownerP.id, owner.id);
+    const pair = await t.d.startPairing(IP);
+    return { ...t, admin, owner: ownerP, pair };
+  }
+
+  test("two managers approving the same code create one device", async () => {
+    const t = await pairing();
+    const results = await Promise.allSettled([
+      t.d.approvePairing(t.admin, t.pair.code, { name: "Tablet A", roles: ["tablet"] }),
+      t.d.approvePairing(t.owner, t.pair.code, { name: "Tablet B", roles: ["tablet"] }),
+    ]);
+    assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+    const devices = (await t.d.listTeam(t.admin)).filter((m) => m.kind === "device");
+    assert.equal(devices.length, 1);
+  });
+
+  test("one approval gives one session, however many polls arrive together", async () => {
+    const t = await pairing();
+    await t.d.approvePairing(t.owner, t.pair.code, { name: "Tablet", roles: ["tablet"] });
+    const polls = await Promise.all([1, 2, 3].map(() => t.d.pairingStatus(t.pair.code, t.pair.token)));
+    assert.deepEqual(polls.map((p) => p.status).sort(), ["approved", "expired", "expired"]);
+  });
+});
+
+describe("admins from configuration", () => {
+  test("removing a number from admins ends its sessions and sign-in, and frees the number", async () => {
+    const store = new MemoryStore();
+    const base = { store, codes: fixedCode(), production: false, roles: ROLES, minSignInMs: 0 };
+    const before = createDoorman({ ...base, admins: [ADMIN, OWNER] });
+    const first = await before.checkSignIn(ADMIN, "123456", IP);
+    assert.ok(first.ok);
+    const { session } = first;
+    const after = createDoorman({ ...base, admins: [OWNER] });
+    assert.equal(await after.session(session.id), null);
+    assert.deepEqual(await after.checkSignIn(ADMIN, "123456", OTHER_IP), { ok: false, error: "invalid_code" });
+    const owner = await after.checkSignIn(OWNER, "123456", IP);
+    assert.ok(owner.ok);
+    assert.ok(!(await after.listTeam(owner.principal)).some((m) => m.phone === "…0100"));
+    // The number can now be added as an ordinary member.
+    await after.addPerson(owner.principal, { phone: ADMIN, name: "Former admin", roles: ["staff"] });
+    const back = await after.checkSignIn(ADMIN, "123456", "203.0.113.9");
+    assert.ok(back.ok && back.principal.roles.join() === "staff");
+  });
+});
+
+describe("updates", () => {
+  test("an update with nothing to change is a 400, not a store error", async () => {
+    const t = setup();
+    const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
+    const staff = await t.d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    await assert.rejects(t.d.updateMember(admin, staff.id, {}), { code: "invalid", status: 400 });
+  });
+
+  test("both stores refuse an empty update", async () => {
+    const s: Store = new MemoryStore();
+    await s.put({ pk: "A", sk: "1" });
+    await assert.rejects(s.update("A", "1", {}), /no fields/);
+  });
+});

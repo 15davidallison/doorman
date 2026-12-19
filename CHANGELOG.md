@@ -15,3 +15,4 @@ First release.
 - Rate limits, a daily text cap and minimum sign-in response times.
 - Hono routes and middleware, a DynamoDB store, a browser client and React hooks.
 - Table schema version 1 (`docs/schema.md`).
+- `Store.update` and `Store.delete` take an optional condition, checked atomically; `delete` returns the deleted item.

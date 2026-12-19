@@ -170,9 +170,15 @@ export function createDoorman(opts: DoormanOptions) {
     return { id: i.sk, kind: i.kind as PrincipalKind, name: String(i.name ?? ""), phone, roles: rs, permissions: permissionsOf(rs) };
   }
 
+  /**
+   * A principal created by a configured admin's first sign-in exists only while their number stays in `admins`:
+   * removing it from configuration ends their sessions and sign-in, like removing any other member.
+   */
+  const revokedAdmin = (i: Item) => i.viaAdmins === true && !(typeof i.phone === "string" && admins.has(i.phone));
+
   async function loadPrincipal(id: string) {
     const i = await store.get("PRINCIPAL", id);
-    return i ? { item: i, principal: toPrincipal(i) } : undefined;
+    return i && !revokedAdmin(i) ? { item: i, principal: toPrincipal(i) } : undefined;
   }
 
   /** Fixed-window limit: true while `key` has been used fewer than `max` times in this window. */
@@ -180,26 +186,45 @@ export function createDoorman(opts: DoormanOptions) {
     const w = Math.floor(sec() / windowS);
     const n = await store.add("RATE", `${key}#${windowS}#${w}`, "n", 1, (w + 1) * windowS + 60);
     if (n > max) {
-      log("ratelimit.hit", { key: key.replace(/\+\d+(\d{4})/, "…$1").replace(/^(\w+:ip):.*/, "$1"), max, windowS });
+      log("ratelimit.hit", { key: key.replace(/\+\d+(\d{4})/, "…$1").replace(/:ip:.*$/, ":ip"), max, windowS });
       return false;
     }
     return true;
   }
 
-  async function knownPhone(phone: string) {
-    return admins.has(phone) || (await store.get("PHONE", phone)) !== undefined;
+  /** The member a number belongs to, if any. A link to a principal that's gone counts as no member. */
+  async function lookupPhone(phone: string): Promise<Principal | undefined> {
+    const link = await store.get("PHONE", phone);
+    return link ? (await loadPrincipal(String(link.principalId)))?.principal : undefined;
+  }
+
+  const knownPhone = async (phone: string) => admins.has(phone) || (await lookupPhone(phone)) !== undefined;
+
+  /**
+   * Links `phone` to principal `id`, which must already be saved (so a failure between the two writes leaves an
+   * unlinked principal, never a link to nothing). Replaces a link left pointing at a principal that's gone
+   * (or a configured admin who has since been removed from `admins`).
+   */
+  async function linkPhone(phone: string, id: string): Promise<boolean> {
+    if (await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true })) return true;
+    const link = await store.get("PHONE", phone);
+    if (!link) return false;
+    const holder = await store.get("PRINCIPAL", String(link.principalId));
+    if (holder && !revokedAdmin(holder)) return false;
+    await store.delete("PHONE", phone, { equals: { field: "principalId", value: String(link.principalId) } });
+    return store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true });
   }
 
   async function principalForPhone(phone: string): Promise<Principal | undefined> {
-    const link = await store.get("PHONE", phone);
-    if (link) return (await loadPrincipal(String(link.principalId)))?.principal;
-    if (!admins.has(phone)) return undefined;
+    const found = await lookupPhone(phone);
+    if (found || !admins.has(phone)) return found;
     // A configured admin signing in for the first time: give them a principal to hang sessions on.
     const id = randomUUID();
-    if (!(await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true }))) {
-      return principalForPhone(phone); // created by a concurrent sign-in
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name: "Admin", phone, roles: [], viaAdmins: true, createdAt: now() });
+    if (!(await linkPhone(phone, id))) {
+      await store.delete("PRINCIPAL", id); // a concurrent sign-in linked first: use theirs
+      return lookupPhone(phone);
     }
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name: "Admin", phone, roles: [], createdAt: now() });
     return (await loadPrincipal(id))?.principal;
   }
 
@@ -261,27 +286,34 @@ export function createDoorman(opts: DoormanOptions) {
   async function startSignInNow(input: string, ip: string): Promise<StartResult> {
     const phone = parsePhone(input);
     if (!phone) return { ok: false, error: "invalid_phone" };
+    // Per IP first. The per-number limits are per number *and* IP, so someone who knows a member's number can't
+    // use up that member's codes from their own address. The daily per-number ceiling bounds cost if they rotate
+    // addresses (Twilio's own per-number limits also apply).
     if (
-      !(await within(`start:${phone}`, 1, 30)) ||
-      !(await within(`start:${phone}`, 5, 3600)) ||
-      !(await within(`start:ip:${ip}`, 30, 3600))
+      !(await within(`start:ip:${ip}`, 30, 3600)) ||
+      !(await within(`start:${phone}:ip:${ip}`, 1, 30)) ||
+      !(await within(`start:${phone}:ip:${ip}`, 5, 3600)) ||
+      !(await within(`start:${phone}`, 20, DAY_S))
     ) {
       return { ok: false, error: "rate_limited" };
     }
     const day = `texts#${DAY_S}#${Math.floor(sec() / DAY_S)}`;
-    if (codes.kind === "real" && Number((await store.get("RATE", day))?.n ?? 0) >= textsPerDay) {
+    const capped = () => {
       log("signin.text_cap", { max: textsPerDay });
-      return { ok: false, error: "unavailable" }; // the same for everyone, team or not
-    }
+      return { ok: false, error: "unavailable" } as const; // the same for everyone, team or not
+    };
     if (!(await knownPhone(phone))) {
+      if (codes.kind === "real" && Number((await store.get("RATE", day))?.n ?? 0) >= textsPerDay) return capped();
       log("signin.unknown", { phone: maskPhone(phone) });
       return { ok: true };
     }
-    if (codes.kind === "real") await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S);
+    // Raise the counter first and check the new value, so parallel requests can't all slip under the cap.
+    if (codes.kind === "real" && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
     try {
       await codes.send(phone);
     } catch (e) {
       if (!(e instanceof CodeProviderError)) throw e;
+      if (codes.kind === "real") await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S); // nothing was sent
       log("signin.send_failed", { phone: maskPhone(phone), reason: e.reason, detail: e.message });
       return { ok: false, error: e.reason };
     }
@@ -293,7 +325,7 @@ export function createDoorman(opts: DoormanOptions) {
   async function checkSignInNow(input: string, code: string, ip: string): Promise<CheckResult> {
     const phone = parsePhone(input);
     if (!phone) return { ok: false, error: "invalid_code" };
-    if (!(await within(`check:${phone}`, 10, 900)) || !(await within(`check:ip:${ip}`, 60, 3600))) {
+    if (!(await within(`check:ip:${ip}`, 60, 3600)) || !(await within(`check:${phone}:ip:${ip}`, 10, 900))) {
       return { ok: false, error: "rate_limited" };
     }
     if (typeof code !== "string" || !/^\d{4,10}$/.test(code.trim())) return { ok: false, error: "invalid_code" };
@@ -378,7 +410,10 @@ export function createDoorman(opts: DoormanOptions) {
   async function listTeam(actor: Principal | null | undefined): Promise<TeamMember[]> {
     requireTeam(actor);
     const items = await store.query("PRINCIPAL");
-    return items.map((i) => member(actor, toPrincipal(i))).sort((a, b) => a.name.localeCompare(b.name));
+    return items
+      .filter((i) => !revokedAdmin(i))
+      .map((i) => member(actor, toPrincipal(i)))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async function addPerson(actor: Principal | null | undefined, input: { phone: string; name: string; roles: string[] }) {
@@ -390,10 +425,11 @@ export function createDoorman(opts: DoormanOptions) {
     const rs = grantable(actor, input.roles);
     if (admins.has(phone)) throw new DoormanError("conflict", "that number is already on the team");
     const id = randomUUID();
-    if (!(await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true }))) {
+    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name, phone, roles: rs, createdAt: now(), createdBy: actor.id });
+    if (!(await linkPhone(phone, id))) {
+      await store.delete("PRINCIPAL", id);
       throw new DoormanError("conflict", "that number is already on the team");
     }
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name, phone, roles: rs, createdAt: now(), createdBy: actor.id });
     log("team.added", { by: actor.id, principal: id, roles: rs });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
@@ -408,6 +444,7 @@ export function createDoorman(opts: DoormanOptions) {
       fields.name = name;
     }
     if (input.roles !== undefined) fields.roles = grantable(actor, input.roles);
+    if (Object.keys(fields).length === 0) throw new DoormanError("invalid", "nothing to change: send name or roles");
     if (!(await store.update("PRINCIPAL", id, fields))) throw new DoormanError("not_found", "no such member");
     log("team.changed", { by: actor.id, principal: id, ...(fields.roles !== undefined && { roles: fields.roles }) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
@@ -417,9 +454,10 @@ export function createDoorman(opts: DoormanOptions) {
   async function removeMember(actor: Principal | null | undefined, id: string) {
     requireTeam(actor);
     const { item, principal } = await editableTarget(actor, id);
-    await store.delete("PRINCIPAL", id);
-    if (principal.phone) await store.delete("PHONE", principal.phone);
+    // Link first: if a later write fails, what's left is a principal that can't sign in and can be removed again.
+    if (principal.phone) await store.delete("PHONE", principal.phone, { equals: { field: "principalId", value: id } });
     if (typeof item.keyHash === "string") await store.delete("KEY", item.keyHash);
+    await store.delete("PRINCIPAL", id);
     log("team.removed", { by: actor.id, principal: id });
   }
 
@@ -462,7 +500,8 @@ export function createDoorman(opts: DoormanOptions) {
     if (!pending || pending.principalId) throw new DoormanError("not_found", "that code has expired");
     const id = randomUUID();
     await store.put({ pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id });
-    if (!(await store.update("PAIR", key, { principalId: id }))) {
+    // Only the first approval wins; a second manager approving at the same moment gets "expired" and leaves nothing.
+    if (!(await store.update("PAIR", key, { principalId: id }, { lacks: "principalId" }))) {
       await store.delete("PRINCIPAL", id);
       throw new DoormanError("not_found", "that code has expired");
     }
@@ -475,7 +514,9 @@ export function createDoorman(opts: DoormanOptions) {
     const pending = await store.get("PAIR", key);
     if (!pending || typeof secret !== "string" || pending.tokenHash !== sha(secret)) return { status: "expired" };
     if (!pending.principalId) return { status: "pending" };
-    await store.delete("PAIR", key); // one session per approval
+    // Claim the approval with one conditional delete: of two polls arriving together, only one gets a session.
+    const claimed = await store.delete("PAIR", key, { equals: { field: "principalId", value: String(pending.principalId) } });
+    if (!claimed) return { status: "expired" };
     const p = await loadPrincipal(String(pending.principalId));
     if (!p) return { status: "expired" };
     return { status: "approved", session: await createSession(p.principal), principal: p.principal };
