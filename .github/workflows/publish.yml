@@ -44,7 +44,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
-      - name: Publish (skipped if this version is already on npm, e.g. a first version published by hand)
+      - name: Publish (skipped if this version is already on npm, e.g. a re-run)
         run: |
           name="$(node -p 'require("./package.json").name')"
           version="$(node -p 'require("./package.json").version')"
