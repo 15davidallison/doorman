@@ -50,6 +50,8 @@ jobs:
           version="$(node -p 'require("./package.json").version')"
           if npm view "$name@$version" version >/dev/null 2>&1; then
             echo "::notice::$name@$version is already on npm; nothing to publish"
+          elif [[ "$version" == *-* ]]; then
+            npm publish --access public --tag next # a prerelease (e.g. 1.2.0-rc.1) never becomes "latest"
           else
             npm publish --access public
           fi
