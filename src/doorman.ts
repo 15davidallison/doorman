@@ -549,7 +549,23 @@ export function createDoorman(opts: DoormanOptions) {
       if (!mine) await unlink("IDENTITY", identity, id);
       throw e;
     });
+    await keepListed(id, identity); // a remove running alongside may have deleted the link after we checked it
     if (added) log("team.identity_linked", { by: id, principal: id, provider: providerOf(identity) });
+  }
+
+  /**
+   * Restores the rule that the list names only identities that sign the person in, after a link and a remove of the
+   * same identity overlap. Each side calls it after its last write (the link after writing the list, the remove
+   * after deleting the `IDENTITY` item), so at least one of them sees the other's write. If the identity is listed
+   * but its item is gone, the item is written again, which reads as "removed, then linked". If someone else took it
+   * meanwhile, it comes off the list instead.
+   */
+  async function keepListed(id: string, identity: string) {
+    const item = await store.get("PRINCIPAL", id);
+    if (!item || !strings(item.identities).includes(identity)) return;
+    if ((await store.get("IDENTITY", identity))?.principalId === id) return;
+    if (await link("IDENTITY", identity, id)) return;
+    await changeIdentities(id, (ids) => (ids.includes(identity) ? ids.filter((i) => i !== identity) : undefined));
   }
 
   /**
@@ -729,6 +745,7 @@ export function createDoorman(opts: DoormanOptions) {
       return ids.filter((i) => i !== identity);
     });
     await unlink("IDENTITY", identity, id);
+    await keepListed(id, identity); // a link running alongside may have put it back on the list
     log("team.identity_unlinked", { by: actor.id, principal: id, provider: providerOf(identity) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }

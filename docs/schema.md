@@ -32,7 +32,9 @@ Times other than `expires` are epoch milliseconds.
   `IDENTITY` items decide who signs in; the principal's `identities` list is for display, clean-up and the "only way
   in" check. Writes of the list are conditional on `identitiesRev`. Linking writes the `IDENTITY` item before the
   list and unlinking writes the list before deleting the item, so the list never names an identity that doesn't sign
-  the person in. A person may have a phone, identities, or both (never neither); devices and test principals have no
+  the person in. When a link and an unlink of the same identity overlap, each re-checks after its last write (the link
+  reads the item, the unlink reads the list); whichever sees a listed identity without its item writes the item again,
+  or takes it off the list if another principal holds it. A person may have a phone, identities, or both (never neither); devices and test principals have no
   identities.
 - `ROLE` items exist only with managed roles (a permissions catalog), and only for roles created at run time: the
   app's roles in code are never stored, and a `ROLE` item with a code role's name is ignored. Role edits and deletes

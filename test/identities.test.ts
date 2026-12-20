@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { createDoorman, DoormanError, fixedCode } from "../src/index.ts";
+import { createDoorman, DoormanError, fixedCode, type Principal } from "../src/index.ts";
 import { ADMIN, IP, OWNER, ROLES, STAFF, setup, signIn } from "./helpers.ts";
 
 const rejects = (p: Promise<unknown>, code: DoormanError["code"]) =>
@@ -187,5 +187,73 @@ describe("linked identities: concurrent changes", () => {
     assert.ok((await d.signInWith("github", "5")).ok);
     await d.removeIdentity(admin, admin.id, "github:5");
     assert.deepEqual(await d.signInWith("github", "5"), { ok: false, error: "unknown_identity" });
+  });
+
+  /** Every listed identity signs the person in: the rule the "only way in" check relies on. */
+  async function assertListedSignIn(d: ReturnType<typeof setup>["d"], admin: Principal, id: string) {
+    const listed = (await d.listTeam(admin)).find((m) => m.id === id)?.identities ?? [];
+    for (const i of listed) {
+      const [provider, subject] = i.split(":");
+      const r = await d.signInWith(provider, subject);
+      assert.ok(r.ok && r.principal.id === id, `${i} is listed and signs them in`);
+    }
+    return listed;
+  }
+
+  test("a re-link landing between a remove's list write and its unlink keeps the identity working", async () => {
+    const { d, admin, store } = await withAdmin();
+    const m = await d.addPerson(admin, { identities: ["github:1", "gitlab:1"], name: "Gil", roles: ["staff"] });
+    const gil = await d.signInWith("gitlab", "1");
+    assert.ok(gil.ok);
+    const realDelete = store.delete.bind(store);
+    store.delete = async (pk, sk, cond) => {
+      if (pk === "IDENTITY" && sk === "github:1") {
+        store.delete = realDelete;
+        await d.linkIdentity(gil.principal, "github", "1"); // runs whole, after the list write, before the unlink
+      }
+      return realDelete(pk, sk, cond);
+    };
+    await d.removeIdentity(gil.principal, m.id, "github:1");
+    const listed = await assertListedSignIn(d, admin, m.id);
+    assert.deepEqual(listed, ["github:1", "gitlab:1"]); // as if removed, then linked again
+    // So removing the other one leaves a way in that works.
+    await d.removeIdentity(gil.principal, m.id, "gitlab:1");
+    assert.ok((await d.signInWith("github", "1")).ok);
+  });
+
+  test("an unlink landing between a re-link's check and its list write keeps the identity working", async () => {
+    const { d, admin, store } = await withAdmin();
+    const m = await d.addPerson(admin, { identities: ["github:1", "gitlab:1"], name: "Gil", roles: ["staff"] });
+    const gil = await d.signInWith("gitlab", "1");
+    assert.ok(gil.ok);
+    const realDelete = store.delete.bind(store);
+    const realUpdate = store.update.bind(store);
+    let linking: Promise<void> | undefined;
+    let reachedWrite!: () => void;
+    let openGate!: () => void;
+    const atWrite = new Promise<void>((r) => (reachedWrite = r));
+    const gate = new Promise<void>((r) => (openGate = r));
+    // The remove has written the list; before it deletes the item, the link starts, sees the item as its own, and
+    // is held just before writing the list.
+    store.delete = async (pk, sk, cond) => {
+      if (pk === "IDENTITY" && sk === "github:1") {
+        store.delete = realDelete;
+        store.update = async (upk, usk, fields, ucond) => {
+          if (upk === "PRINCIPAL" && "identities" in fields) {
+            store.update = realUpdate;
+            reachedWrite();
+            await gate;
+          }
+          return realUpdate(upk, usk, fields, ucond);
+        };
+        linking = d.linkIdentity(gil.principal, "github", "1");
+        await atWrite;
+      }
+      return realDelete(pk, sk, cond);
+    };
+    await d.removeIdentity(gil.principal, m.id, "github:1"); // unlinks; its own check still sees [gitlab:1]
+    openGate();
+    await linking; // writes [github:1, gitlab:1], then its check finds the item gone and writes it again
+    assert.deepEqual(await assertListedSignIn(d, admin, m.id), ["github:1", "gitlab:1"]);
   });
 });
