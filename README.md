@@ -313,6 +313,14 @@ Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answ
 time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
 `signin.failed`, `team.changed`, `role.changed`, …) with phone numbers masked.
 
+**Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
+`team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
+`team.identity_unlinked`, `team.device_paired`, `role.created`, `role.changed` (with the permissions `from` and to) and
+`role.deleted` (with what the role held). doorman doesn't store them: they go wherever the `log` option sends them,
+by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep them as long as
+your audit needs, for example by setting the function's log retention or sending these events to a log of their
+own.
+
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 
 ## Storage

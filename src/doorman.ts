@@ -725,7 +725,7 @@ export function createDoorman(opts: DoormanOptions) {
   async function updateMember(actor: Principal | null | undefined, id: string, input: { name?: string; roles?: string[] }) {
     requireTeam(actor);
     const rm = await currentRoles();
-    await editableTarget(actor, id, rm);
+    const { item: before } = await editableTarget(actor, id, rm);
     const fields: Record<string, unknown> = {};
     if (input.name !== undefined) {
       const name = cleanName(input.name);
@@ -735,7 +735,11 @@ export function createDoorman(opts: DoormanOptions) {
     if (input.roles !== undefined) fields.roles = grantable(actor, input.roles, rm);
     if (Object.keys(fields).length === 0) throw new DoormanError("invalid", "nothing to change: send name or roles");
     if (!(await store.update("PRINCIPAL", id, fields))) throw new DoormanError("not_found", "no such member");
-    log("team.changed", { by: actor.id, principal: id, ...(fields.roles !== undefined && { roles: fields.roles }) });
+    log("team.changed", {
+      by: actor.id,
+      principal: id,
+      ...(fields.roles !== undefined && { from: strings(before.roles), roles: fields.roles }),
+    });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 
@@ -899,7 +903,7 @@ export function createDoorman(opts: DoormanOptions) {
       { equals: { field: "rev", value: String(cur.rev) } },
     );
     if (!ok) throw new DoormanError("conflict", "the role changed meanwhile: reload and try again");
-    log("role.changed", { by: actor.id, role: cur.sk, permissions });
+    log("role.changed", { by: actor.id, role: cur.sk, from: effective(cur.permissions), permissions });
     return roleView(actor, cur.sk, permissions, (await roleHolders()).get(cur.sk) ?? 0);
   }
 
@@ -913,7 +917,7 @@ export function createDoorman(opts: DoormanOptions) {
     if (!(await store.delete("ROLE", cur.sk, { equals: { field: "rev", value: String(cur.rev) } }))) {
       throw new DoormanError("conflict", "the role changed meanwhile: reload and try again");
     }
-    log("role.deleted", { by: actor.id, role: cur.sk });
+    log("role.deleted", { by: actor.id, role: cur.sk, permissions: effective(cur.permissions) });
   }
 
   // ---------- device pairing ----------

@@ -272,3 +272,20 @@ describe("managed roles: names still held", () => {
     await d2.createRole(t.admin, { name: "staff", permissions: ["menu.edit"] });
   });
 });
+
+describe("managed roles: audit events", () => {
+  test("role and team changes record who made them, and what changed from and to", async () => {
+    const { d, admin, events } = await managed();
+    await d.createRole(admin, { name: "baker", permissions: ["menu.edit"] });
+    await d.updateRole(admin, "baker", { permissions: ["hot.press", "menu.edit"] });
+    const m = await d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["baker"] });
+    await d.updateMember(admin, m.id, { roles: ["staff"] });
+    await d.deleteRole(admin, "baker");
+    const by = (e: string) => events.find((x) => x.event === e)?.data;
+    assert.deepEqual(by("role.created"), { by: admin.id, role: "baker", permissions: ["menu.edit"] });
+    assert.deepEqual(by("role.changed"), { by: admin.id, role: "baker", from: ["menu.edit"], permissions: ["hot.press", "menu.edit"] });
+    assert.deepEqual(by("team.changed"), { by: admin.id, principal: m.id, from: ["baker"], roles: ["staff"] });
+    assert.deepEqual(by("role.deleted"), { by: admin.id, role: "baker", permissions: ["hot.press", "menu.edit"] });
+  });
+});
+

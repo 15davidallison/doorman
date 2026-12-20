@@ -22,6 +22,8 @@ nothing (`docs/schema.md`).
   unlinks one, from yourself or a member you can change, but never someone's only way in, and signs the person out
   everywhere, so a session the identity started can't outlive it. Changes to a member's
   identities are conditional writes, so concurrent changes can't lose one or remove the last way in.
+- Team and role change events record what changed: `team.changed` and `role.changed` carry the previous roles or
+  permissions (`from`), and `role.deleted` what the role held. The README lists the audit events.
 - A new role can't take a name that members still hold, so it can't hand them permissions nobody granted.
 - `TeamMember` now has `identities` (always a list), and `Principal` has `identities` when there are any.
 - Role names are matched as the object's own keys, so a role named like an `Object` property (`constructor`) can't
