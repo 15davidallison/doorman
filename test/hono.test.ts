@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Hono } from "hono";
 import { cloudFrontViewerIp, type DoormanEnv, doormanHono, viewerKey } from "../src/hono.ts";
-import { ADMIN, OWNER, STAFF, setup } from "./helpers.ts";
+import { ADMIN, CONSENT, OWNER, STAFF, setup } from "./helpers.ts";
 
 const ORIGIN = "https://app.example.com";
 
@@ -47,7 +47,7 @@ function app(over: Parameters<typeof setup>[0] = {}) {
   }
   const signIn = async (phone: string) => {
     t.tick(31_000);
-    await call("POST", "/api/auth/start", { phone });
+    await call("POST", "/api/auth/start", { phone, consentVersion: CONSENT.version });
     return call("POST", "/api/auth/check", { phone, code: "123456" });
   };
   return { ...t, call, signIn, reset: () => (cookies = {}), cookies: () => cookies };
@@ -73,14 +73,14 @@ describe("hono routes", () => {
 
   test("refuses state-changing calls from other origins", async () => {
     const a = app();
-    const r = await a.call("POST", "/api/auth/start", { phone: ADMIN }, { origin: "https://evil.example" });
+    const r = await a.call("POST", "/api/auth/start", { phone: ADMIN, consentVersion: CONSENT.version }, { origin: "https://evil.example" });
     assert.equal(r.status, 403);
-    assert.equal((await a.call("POST", "/api/auth/start", { phone: ADMIN }, { origin: "http://localhost:5173" })).status, 200);
+    assert.equal((await a.call("POST", "/api/auth/start", { phone: ADMIN, consentVersion: CONSENT.version }, { origin: "http://localhost:5173" })).status, 200);
   });
 
   test("sign-in errors map to statuses", async () => {
     const a = app();
-    assert.equal((await a.call("POST", "/api/auth/start", { phone: "nope" })).status, 400);
+    assert.equal((await a.call("POST", "/api/auth/start", { phone: "nope", consentVersion: CONSENT.version })).status, 400);
     assert.equal((await a.call("POST", "/api/auth/check", { phone: ADMIN, code: "000000" })).status, 400);
   });
 
@@ -135,7 +135,7 @@ describe("hono routes", () => {
 
   test("sign-in calls without a trusted address are refused", async () => {
     const a = app();
-    const r = await a.call("POST", "/api/auth/start", { phone: ADMIN }, { "cloudfront-viewer-address": "", "x-forwarded-for": "203.0.113.9" });
+    const r = await a.call("POST", "/api/auth/start", { phone: ADMIN, consentVersion: CONSENT.version }, { "cloudfront-viewer-address": "", "x-forwarded-for": "203.0.113.9" });
     assert.equal(r.status, 400);
   });
 

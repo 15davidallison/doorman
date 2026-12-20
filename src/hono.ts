@@ -75,7 +75,7 @@ export function viewerKey(h: string | undefined): string | undefined {
     .join(":")}::/64`;
 }
 
-const STATUS = { invalid_phone: 400, invalid_code: 400, rate_limited: 429, unavailable: 503 } as const;
+const STATUS = { invalid_phone: 400, invalid_code: 400, rate_limited: 429, unavailable: 503, consent_required: 409 } as const;
 
 export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   if (typeof opts.ip !== "function") throw new Error("doormanHono: an ip function is required");
@@ -150,7 +150,12 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   routes.post("/start", async (c) => {
     const addr = ip(c);
     if (!addr) return noIp(c);
-    const r = await d.startSignIn(str((await body(c)).phone), addr);
+    const b = await body(c);
+    const r = await d.startSignIn(str(b.phone), addr, {
+      consentVersion: typeof b.consentVersion === "string" ? b.consentVersion : undefined,
+      userAgent: c.req.header("user-agent"),
+      page: c.req.header("referer"), // same-origin requests send the page's URL; doorman keeps only origin and path
+    });
     return r.ok ? c.json({ ok: true }) : c.json({ error: r.error }, STATUS[r.error]);
   });
 

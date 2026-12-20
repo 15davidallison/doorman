@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.3.0 (2026-12-20)
+
+**Consent records.** Twilio's Verify policy asks senders to get consent before texting a code, and to keep evidence
+of each consent event; Twilio doesn't keep it. doorman now records it in the app's table. Table schema version 3 adds
+items and rewrites nothing (`docs/schema.md`).
+
+- **Breaking:** a real code provider (`twilioVerify`, or any `kind: "real"`) needs `consent: { version, notice,
+  termsUrl }`, the notice the screen where codes are requested shows next to the phone field. With it, `startSignIn`
+  and `POST /start` refuse a request that doesn't name the current version with `consent_required` (HTTP 409), before
+  looking at the number. Send it from the browser with `client.start(phone, { consentVersion })` or
+  `useSignIn(client, onSignedIn, { consentVersion })`. Change the version whenever the notice or the terms change.
+- Before each real text, an `opt_in` record: time, number, the notice shown (its exact wording is stored once per
+  version), the client address, User-Agent, page (origin and path), and the principal. If it can't be written,
+  nothing is sent. `twilioVerify` returns the Verification SID, which is added to the record, so it can be matched
+  with Twilio's own logs. Strangers' numbers and the fixed-code provider record nothing.
+- When Twilio refuses a send because the number opted out (error 21610, e.g. after a STOP reply), an `opt_out`
+  record, and `CodeProviderError` has a new reason, `opted_out`.
+- Records never expire. The README's "Consent records" shows how to read them for a number.
+- `startSignIn(phone, ip, context?)` takes the consent version, User-Agent and page; `doormanHono` fills in the last
+  two from the request. A `CodeProvider`'s `send` may return `{ ref }`; providers that return nothing still work.
+- New log events: `signin.consent_recorded`, `signin.opted_out`.
+- doorman makes the same DynamoDB calls as before (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`).
+
 ## v0.2.0 (2026-12-20)
 
 Two opt-in features. Apps that use neither keep working unchanged; table schema version 2 adds items and rewrites

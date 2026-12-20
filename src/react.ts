@@ -42,9 +42,10 @@ export function useDoorman(client: DoormanClient) {
 
 /**
  * The two-step phone sign-in. Nothing submits on its own: call `start` and `check` from the form's submit.
- * `error` is an API code ("invalid_phone", "invalid_code", "rate_limited", "unavailable") or "network".
+ * `error` is an API code ("invalid_phone", "invalid_code", "rate_limited", "unavailable", "consent_required") or
+ * "network". Pass `consentVersion`, the version of the consent notice your phone form shows, when the app sets one.
  */
-export function useSignIn(client: DoormanClient, onSignedIn: (p: SignedIn) => void) {
+export function useSignIn(client: DoormanClient, onSignedIn: (p: SignedIn) => void, opts: { consentVersion?: string } = {}) {
   const [step, setStep] = useState<"phone" | "code">("phone");
   const [phone, setPhone] = useState("");
   const [busy, setBusy] = useState(false);
@@ -69,13 +70,13 @@ export function useSignIn(client: DoormanClient, onSignedIn: (p: SignedIn) => vo
     error,
     start: (p: string) =>
       run(async () => {
-        await client.start(p);
+        await client.start(p, { consentVersion: opts.consentVersion });
         setPhone(p);
         setStep("code");
       }),
     check: (code: string) => run(async () => onSignedIn(await client.check(phone, code))),
     /** Send another code to the same number. */
-    resend: () => run(async () => void (await client.start(phone))),
+    resend: () => run(async () => void (await client.start(phone, { consentVersion: opts.consentVersion }))),
     back: () => {
       setStep("phone");
       setError(null);
