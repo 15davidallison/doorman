@@ -19,7 +19,8 @@ nothing (`docs/schema.md`).
   cookie. Unknown identities are refused and create nothing. `addPerson` takes a phone, identities, or both. An
   existing member links identities only to themselves (`linkIdentity`, after your app verifies one), so a manager
   can never attach an identity to someone else's account. `removeIdentity` (`DELETE /team/:id/identities/:identity`)
-  unlinks one, from yourself or a member you can change, but never someone's only way in. Changes to a member's
+  unlinks one, from yourself or a member you can change, but never someone's only way in, and signs the person out
+  everywhere, so a session the identity started can't outlive it. Changes to a member's
   identities are conditional writes, so concurrent changes can't lose one or remove the last way in.
 - A new role can't take a name that members still hold, so it can't hand them permissions nobody granted.
 - `TeamMember` now has `identities` (always a list), and `Principal` has `identities` when there are any.

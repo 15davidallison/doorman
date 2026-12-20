@@ -249,7 +249,8 @@ app.get("/api/github/callback", async (c) => {
   else is still signed in never links to their account.
 - **Unlinking:** anyone may unlink their own identities, and a manager may unlink them from a member they can change
   (`DELETE /team/:id/identities/:identity`). Someone's only way in (no phone, one identity) can't be unlinked: remove
-  the member instead.
+  the member instead. **Unlinking signs the person out everywhere**, so a session started through a compromised
+  account ends at once; they sign in again with what's left.
 - An identity on a configured admin works only while their number is in `admins`.
 - Devices and test principals can't have identities.
 

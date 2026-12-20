@@ -529,8 +529,16 @@ export function createDoorman(opts: DoormanOptions) {
       log("signin.unknown_identity", { provider: String(provider).slice(0, 20) });
       return { ok: false, error: "unknown_identity" };
     }
+    const session = await createSession(principal);
+    // An unlink between the lookup and the session write would miss this session (it signs out sessions created
+    // before it), so make sure the identity still belongs to them now that the session exists.
+    if ((await store.get("IDENTITY", identity))?.principalId !== principal.id) {
+      await signOut(session.id);
+      log("signin.unknown_identity", { provider: providerOf(identity) });
+      return { ok: false, error: "unknown_identity" };
+    }
     log("signin.ok", { principal: principal.id, via: providerOf(identity) });
-    return { ok: true, session: await createSession(principal), principal };
+    return { ok: true, session, principal };
   }
 
   /**
@@ -733,7 +741,8 @@ export function createDoorman(opts: DoormanOptions) {
 
   /**
    * Unlinks an identity: from yourself, or from a member you can change. Refused when it's their only way to sign
-   * in (no phone and no other identity): remove the member instead.
+   * in (no phone and no other identity): remove the member instead. Signs them out everywhere, as sessions don't
+   * record which identity started them.
    */
   async function removeIdentity(actor: Principal | null | undefined, id: string, identity: string) {
     if (!actor) throw new DoormanError("forbidden", "not allowed");
@@ -758,6 +767,9 @@ export function createDoorman(opts: DoormanOptions) {
     });
     await unlink("IDENTITY", identity, id);
     await keepListed(id, identity); // a link running alongside may have put it back on the list
+    // Sessions don't record how they began, so end all of theirs: one the identity started (perhaps by someone who
+    // took over that account) mustn't outlive the link.
+    await store.update("PRINCIPAL", id, { signedOutAt: now() });
     log("team.identity_unlinked", { by: actor.id, principal: id, provider: providerOf(identity) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }

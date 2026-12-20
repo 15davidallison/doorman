@@ -257,3 +257,44 @@ describe("linked identities: concurrent changes", () => {
     assert.deepEqual(await assertListedSignIn(d, admin, m.id), ["github:1", "gitlab:1"]);
   });
 });
+
+describe("linked identities: unlinking signs the person out", () => {
+  test("a session started with an unlinked identity ends at once, and so do their other sessions", async () => {
+    const { d, admin, tick } = await withAdmin();
+    const m = await d.addPerson(admin, { phone: STAFF, identities: ["github:66"], name: "Sam", roles: ["staff"] });
+    const byGithub = await d.signInWith("github", "66"); // say, someone who took over that GitHub account
+    assert.ok(byGithub.ok);
+    const byPhone = await signIn(d, STAFF, tick);
+    await d.removeIdentity(admin, m.id, "github:66");
+    assert.equal(await d.session(byGithub.session.id), null);
+    assert.equal(await d.session(byPhone.session.id), null);
+    // Signing in again by phone works.
+    assert.ok(await d.session((await signIn(d, STAFF, tick)).session.id));
+  });
+
+  test("unlinking your own identity signs you out too", async () => {
+    const { d, admin } = await withAdmin();
+    await d.addPerson(admin, { identities: ["github:67", "gitlab:67"], name: "Gil", roles: ["staff"] });
+    const r = await d.signInWith("gitlab", "67");
+    assert.ok(r.ok);
+    await d.removeIdentity(r.principal, r.principal.id, "github:67");
+    assert.equal(await d.session(r.session.id), null);
+  });
+
+  test("a sign-in racing the unlink doesn't keep a session", async () => {
+    const { d, admin, store } = await withAdmin();
+    const m = await d.addPerson(admin, { phone: STAFF, identities: ["github:68"], name: "Sam", roles: ["staff"] });
+    const realPut = store.put.bind(store);
+    // The unlink (and its sign-out) lands after the sign-in looked the identity up, before its session is written.
+    store.put = async (item, opts) => {
+      if (item.pk === "SESSION") {
+        store.put = realPut;
+        await d.removeIdentity(admin, m.id, "github:68");
+      }
+      return realPut(item, opts);
+    };
+    assert.deepEqual(await d.signInWith("github", "68"), { ok: false, error: "unknown_identity" });
+    assert.equal((await store.query("SESSION")).filter((s) => s.principalId === m.id).length, 0);
+  });
+});
+
