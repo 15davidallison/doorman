@@ -177,8 +177,13 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   routes.get("/team", async (c) => c.json({ team: await d.listTeam(c.get("principal")) }));
   routes.post("/team", async (c) => {
     const b = await body(c);
-    const m = await d.addPerson(c.get("principal"), { phone: str(b.phone), name: str(b.name), roles: list(b.roles) });
-    return c.json({ member: m }, 201);
+    const input = {
+      phone: b.phone === undefined ? undefined : str(b.phone),
+      identities: b.identities === undefined ? undefined : list(b.identities),
+      name: str(b.name),
+      roles: list(b.roles),
+    };
+    return c.json({ member: await d.addPerson(c.get("principal"), input) }, 201);
   });
   routes.patch("/team/:id", async (c) => {
     const b = await body(c);
@@ -193,6 +198,35 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
     await d.signOutEverywhere(c.get("principal"), c.req.param("id"));
     return c.json({ ok: true });
   });
+  routes.post("/team/:id/identities", async (c) => {
+    const m = await d.addIdentity(c.get("principal"), c.req.param("id"), str((await body(c)).identity));
+    return c.json({ member: m }, 201);
+  });
+  routes.delete("/team/:id/identities/:identity", async (c) => {
+    return c.json({ member: await d.removeIdentity(c.get("principal"), c.req.param("id"), c.req.param("identity")) });
+  });
+
+  // Managed roles: only with a permissions catalog.
+  if (d.managedRoles) {
+    routes.get("/roles", async (c) => c.json(await d.listRoles(c.get("principal"))));
+    routes.post("/roles", async (c) => {
+      const b = await body(c);
+      const role = await d.createRole(c.get("principal"), { name: str(b.name), permissions: list(b.permissions) });
+      return c.json({ role }, 201);
+    });
+    routes.patch("/roles/:name", async (c) => {
+      const b = await body(c);
+      return c.json({ role: await d.updateRole(c.get("principal"), c.req.param("name"), { permissions: list(b.permissions) }) });
+    });
+    routes.delete("/roles/:name", async (c) => {
+      await d.deleteRole(c.get("principal"), c.req.param("name"));
+      return c.json({ ok: true });
+    });
+  } else {
+    const fixed = (c: Context) => c.json({ error: "not_found", message: "this app's roles are fixed in code" }, 404);
+    routes.all("/roles", fixed);
+    routes.all("/roles/*", fixed);
+  }
 
   // Device side: get a code to show, then poll until a manager approves it.
   routes.post("/pair", async (c) => {
@@ -216,5 +250,11 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
     return c.json({ member: m }, 201);
   });
 
-  return { routes, authenticate, requirePermission, requireSignedIn, sameOrigin };
+  /**
+   * Sets the session cookie for a session your own route started, e.g. a GitHub OAuth callback that called
+   * `doorman.signInWith("github", userId)`.
+   */
+  const startSession = (c: Context, s: Session) => setSession(c, s);
+
+  return { routes, authenticate, requirePermission, requireSignedIn, sameOrigin, startSession };
 }

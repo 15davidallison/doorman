@@ -7,7 +7,10 @@ shared service.
   the codes; doorman never sees a real one. Only people on the team get a text. Every other number gets the same
   answer and no text, so a stranger costs nothing and the answer doesn't reveal who's on the team.
 - **Roles you define, checked on every request.** An app declares its roles and what each may do. Removing someone or
-  changing their role takes effect on their next request.
+  changing their role takes effect on their next request. Optionally, roles can be **managed at run time** from your
+  own settings screen, within a permission catalog you declare.
+- **Other ways in, same person.** Link an identity your app already verifies, such as a GitHub account, so someone
+  can sign in by phone or by GitHub and get the same access either way.
 - **Team management in your own screens.** Owners add, edit and remove people, pair devices and sign people out
   everywhere through a small API. doorman draws no UI: you get React hooks and build the screens to match your app.
 - **Devices.** A shared tablet pairs from a signed-in manager's phone and stays signed in while it's in use.
@@ -34,7 +37,7 @@ Install the peer dependencies for the entry points you use: `hono` for `…/hono
 | `@opinionatedsoftware/doorman/hono` | The routes to mount, plus `authenticate`, `requirePermission`, `sameOrigin` middleware |
 | `@opinionatedsoftware/doorman/dynamo` | `DynamoStore` and `doormanTable` (the table's shape for SST) |
 | `@opinionatedsoftware/doorman/client` | Browser fetch wrappers |
-| `@opinionatedsoftware/doorman/react` | `useDoorman`, `useSignIn`, `useTeam` |
+| `@opinionatedsoftware/doorman/react` | `useDoorman`, `useSignIn`, `useTeam`, `useRoles` |
 
 ## Quickstart
 
@@ -122,8 +125,8 @@ function SignIn({ onSignedIn }) {
 }
 ```
 
-`useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere and
-approve-pairing calls.
+`useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere,
+link/unlink-identity and approve-pairing calls. `useRoles(client)` does the same for a roles screen (managed roles).
 
 ## Roles and permissions
 
@@ -172,6 +175,72 @@ app.get("/api/summary", (c) => {
 - In tests, give a test principal the role and send its key (see "Local development and tests"):
   `await doorman.createTestPrincipal({ name: "Report runner", roles: ["viewer"] })`, then
   `Authorization: Bearer <key>`. `test/readme-permissions.test.ts` runs this example.
+
+## Managed roles
+
+By default an app's roles are fixed in code. To let people edit them from a settings screen instead, pass a
+**permission catalog**: every permission the app checks, with a description for the screen.
+
+```ts
+const doorman = createDoorman({
+  // ...
+  permissions: {
+    "menu.edit": "Change the menu",
+    "orders.view": "See orders",
+    "orders.refund": "Refund an order",
+  },
+  roles: {
+    // Seeds: each is written to the table once, if missing. After that, the table's copy counts.
+    owner: ["doorman.team", "doorman.roles", "menu.edit", "orders.view", "orders.refund"],
+    staff: ["menu.edit", "orders.view"],
+  },
+});
+```
+
+- Roles then live in the table. A seed is written once: changing it in code later doesn't overwrite edits, and a seed
+  someone deleted isn't written again.
+- A role may hold only catalog permissions, or `"*"`. `doorman.team` and `doorman.roles` are always in the catalog.
+  **Taking a permission out of the catalog revokes it** from every role.
+- **`doorman.roles`** lets someone list, create, change and delete roles: `GET /roles` (roles with their member counts,
+  plus the catalog), `POST /roles`, `PATCH /roles/:name`, `DELETE /roles/:name`. `doorman.team` alone may list them,
+  so a team screen can offer roles to grant.
+- **Grant only what you hold**, for roles too: creating or deleting a role needs every permission in it, and changing
+  one needs every permission in both the old and the new definition. Each role in the list says whether you may edit
+  it. A role that anyone holds can't be deleted. A change applies on each holder's next request.
+- Edits are conditional: if someone else changed a role after you loaded it, yours is refused with `409` (reload and
+  try again).
+- `admin` stays built in and can't be created, changed or granted.
+- Each request reads the roles with one extra query on the table.
+
+Without a catalog nothing changes, and the `/roles` routes answer `404`.
+
+## Linked identities (sign in with GitHub, or anything else you verify)
+
+A person can have a phone number, linked identities, or both. An identity is `<provider>:<subject>`, e.g.
+`github:12345`. Use an ID that never changes (GitHub's numeric user ID), never a login or email that can be renamed.
+
+doorman doesn't talk to GitHub. Your app runs the OAuth flow, and once it knows the user's ID:
+
+```ts
+app.get("/api/github/callback", async (c) => {
+  const githubUserId = await verifyWithGitHub(c); // your OAuth code exchange
+  const r = await doorman.signInWith("github", String(githubUserId));
+  if (!r.ok) return c.redirect("/sign-in?failed=1"); // say no more than for a wrong code
+  auth.startSession(c, r.session); // the same session cookie as a phone sign-in
+  return c.redirect("/");
+});
+```
+
+- An identity nobody on the team has is refused (`unknown_identity`) and creates nothing.
+- **Add people** with a phone, identities, or both: `POST /team` with `{ "identities": ["github:12345"], "name": …,
+  "roles": […] }`. Link or unlink identities on a member you can change: `POST /team/:id/identities`,
+  `DELETE /team/:id/identities/:identity`. You can't unlink someone's only way in (no phone, one identity): remove them
+  instead.
+- **Link your own**: the team API can't change you (or an admin), so call `doorman.linkIdentity(principal, "github",
+  id)` from a route where the signed-in person has just verified that identity, e.g. the same OAuth callback reached
+  while signed in. Anyone may unlink their own identities, except their only way in.
+- An identity on a configured admin works only while their number is in `admins`.
+- Devices and test principals can't have identities.
 
 ## Sessions
 
@@ -230,7 +299,7 @@ Without it, all of these are refused.
 
 Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answers are the same, and take the same
 time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
-`signin.failed`, `team.changed`, …) with phone numbers masked.
+`signin.failed`, `team.changed`, `role.changed`, …) with phone numbers masked.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 

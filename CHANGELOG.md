@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.0 (2026-12-20)
+
+Two opt-in features. Apps that use neither keep working unchanged; table schema version 2 adds items and rewrites
+nothing (`docs/schema.md`).
+
+- **Managed roles.** Pass a permission catalog (`permissions: { "menu.edit": "Change the menu", … }`) and roles live
+  in the table: the `roles` in code become seeds, written once if missing. The new permission `doorman.roles` lets
+  someone list, create, change and delete roles (`listRoles`, `createRole`, `updateRole`, `deleteRole`; routes under
+  `/roles`; `client.roles`; React `useRoles`). A role may hold only catalog permissions or `"*"`. You can create,
+  change or delete only a role whose permissions you all hold (both old and new, for a change), and a role anyone holds
+  can't be deleted. Changes apply on each holder's next request. Taking a permission out of the catalog revokes it
+  everywhere. `admin` stays built in.
+- **Linked identities.** A person may sign in by phone, by an external identity such as `github:<numeric user id>`, or
+  both, always as the same principal. `signInWith(provider, subject)` starts a session for an identity your app has
+  already verified (for example in an OAuth callback), and `startSession(c, session)` from `doormanHono` sets the
+  cookie. Unknown identities are refused and create nothing. `linkIdentity` links one to the signed-in person
+  themselves; the team API adds and removes them for others (`addIdentity`, `removeIdentity`;
+  `POST /team/:id/identities`, `DELETE /team/:id/identities/:identity`). `addPerson` takes a phone, identities, or
+  both.
+- `TeamMember` now has `identities` (always a list), and `Principal` has `identities` when there are any.
+- Role names are matched as the object's own keys, so a role named like an `Object` property (`constructor`) can't
+  match by accident.
+- doorman makes the same DynamoDB calls as before (`GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`).
+
 ## v0.1.1 (2026-12-18)
 
 Packaging only; no API changes.
