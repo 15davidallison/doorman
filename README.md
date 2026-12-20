@@ -135,6 +135,44 @@ approve-pairing calls.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
   can change or remove themselves, an admin, or anyone with permissions they don't have.
 
+## Checking permissions
+
+With `doorman` and `auth` from the quickstart, and a role that holds the permission:
+
+```ts
+const doorman = createDoorman({
+  // ...
+  roles: {
+    viewer: ["api.read"],
+    editor: ["api.read", "api.write"],
+  },
+});
+
+app.use("/api/*", auth.authenticate); // once: sets c.get("principal"), or null when signed out
+
+// The whole route needs the permission:
+app.get("/api/report", auth.requirePermission("api.read"), (c) => {
+  const principal = c.get("principal"); // signed in and holds api.read
+  return c.json({ rows: [], viewer: principal?.name });
+});
+
+// Part of a response depends on a permission:
+app.get("/api/summary", (c) => {
+  const summary: { total: number; cost?: number } = { total: 3 };
+  if (doorman.can(c.get("principal"), "cost.view")) summary.cost = 12.5;
+  return c.json(summary);
+});
+```
+
+- Signed out: `401 {"error":"signed_out"}`. Signed in without the permission: `403 {"error":"forbidden"}`.
+- `can()` takes the principal or null, so a signed-out request simply lacks every permission.
+- Roles are read on every request, so a role change applies to the person's next call.
+- In React, `can("api.read")` from `useDoorman` decides what to show. It's a convenience: the server check is the one
+  that counts.
+- In tests, give a test principal the role and send its key (see "Local development and tests"):
+  `await doorman.createTestPrincipal({ name: "Report runner", roles: ["viewer"] })`, then
+  `Authorization: Bearer <key>`. `test/readme-permissions.test.ts` runs this example.
+
 ## Sessions
 
 | | Signed out after | Notes |
