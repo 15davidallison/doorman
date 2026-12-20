@@ -14,7 +14,6 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 | `PAIR` | pairing code (8 characters, no dash) | `tokenHash`, `principalId`? (set on approval) | 10 minutes |
 | `RATE` | `<limit key>#<window s>#<window number>` | `n` | end of window |
 | `SETTINGS` | `admins` | `phones` (the `admins` list last seen, E.164, sorted) | never |
-| `SETTINGS` | `roles` | `seeded` (names of seed roles already written, sorted) | never |
 
 Times other than `expires` are epoch milliseconds.
 
@@ -32,16 +31,16 @@ Times other than `expires` are epoch milliseconds.
 - `IDENTITY` items work like `PHONE` items: unique per app, written after the principal and deleted before it. The
   principal's `identities` list is for display and clean-up; the `IDENTITY` items decide who signs in. A person may
   have a phone, identities, or both (never neither); devices and test principals have no identities.
-- `ROLE` and `SETTINGS`/`roles` exist only with managed roles (a permissions catalog). Once per process, doorman
-  writes each seed role from code that isn't in `seeded` (`ROLE` put only if absent) and then records it, so a seed
-  someone deleted isn't written again. Role edits and deletes are conditional on `rev`. A role's permissions that the
+- `ROLE` items exist only with managed roles (a permissions catalog), and only for roles created at run time: the
+  app's roles in code are never stored, and a `ROLE` item with a code role's name is ignored. Role edits and deletes
+  are conditional on `rev`. A role's permissions that the
   catalog no longer lists are ignored when read. A principal's role that has no `ROLE` item grants nothing.
 
 ## Version history
 
-- **2** (v0.2.0): adds `IDENTITY`, `ROLE`, `SETTINGS`/`roles` and `PRINCIPAL.identities`; `PRINCIPAL.phone` becomes
+- **2** (v0.2.0): adds `IDENTITY`, `ROLE` and `PRINCIPAL.identities`; `PRINCIPAL.phone` becomes
   optional for people. Nothing is rewritten. v0.1 releases read a version 2 table, ignoring the new items, so a
-  rollback keeps working (managed roles then fall back to the roles in code; identity-only people can't sign in).
+  rollback keeps working (run-time roles then grant nothing; identity-only people can't sign in).
 - **1** (v0.1.0): first version.
 
 ## Changing the schema

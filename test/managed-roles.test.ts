@@ -43,7 +43,7 @@ async function reload(d: ReturnType<typeof setup>["d"], phone: string, tick: (ms
 }
 
 describe("managed roles: configuration", () => {
-  test("a seed role may hold only catalog permissions or *", () => {
+  test("a code role may hold only catalog permissions or *", () => {
     assert.throws(() => setup({ permissions: CATALOG, roles: { cook: ["oven.use"] } }), /oven\.use.*catalog/);
     assert.doesNotThrow(() => setup({ permissions: CATALOG, roles: { boss: ["*"] } }));
   });
@@ -68,43 +68,49 @@ describe("managed roles: configuration", () => {
   });
 });
 
-describe("managed roles: seeds", () => {
-  test("seeds are written to the table and listed with the catalog", async () => {
+describe("managed roles: code roles stay authoritative", () => {
+  test("code roles are listed as code, not editable, and nothing is written for them", async () => {
     const { d, admin, store } = await managed();
     const { roles, catalog } = await d.listRoles(admin);
     assert.deepEqual(
-      roles.map((r) => r.name),
-      ["owner", "staff", "tablet"],
+      roles.map((r) => [r.name, r.source, r.editable]),
+      [
+        ["owner", "code", false],
+        ["staff", "code", false],
+        ["tablet", "code", false],
+      ],
     );
     assert.deepEqual(roles.find((r) => r.name === "staff")?.permissions, ["hot.press", "menu.edit"]);
-    assert.ok(roles.every((r) => r.editable && r.members === 0));
     assert.equal(catalog["hours.edit"], "Change opening hours");
-    assert.equal((await store.query("ROLE")).length, 3);
+    assert.deepEqual(await store.query("ROLE"), []);
   });
 
-  test("a seed changed in code doesn't overwrite the table's copy", async () => {
+  test("code roles can't be changed, deleted or shadowed at run time", async () => {
+    const { d, admin } = await managed();
+    await rejects(d.updateRole(admin, "staff", { permissions: ["menu.edit"] }), "forbidden");
+    await rejects(d.deleteRole(admin, "staff"), "forbidden");
+    await rejects(d.createRole(admin, { name: "staff", permissions: [] }), "conflict");
+    await rejects(d.updateRole(admin, "admin", { permissions: [] }), "forbidden");
+    await rejects(d.deleteRole(admin, "admin"), "forbidden");
+  });
+
+  test("a deploy changes a code role; code wins over a table role of the same name", async () => {
     const t = await managed();
-    await t.d.updateRole(t.admin, "staff", { permissions: ["menu.edit"] });
-    const d2 = restart(t, { roles: { ...ROLES, staff: ["hot.press", "menu.edit", "hours.edit"] } });
+    await t.d.createRole(t.admin, { name: "baker", permissions: ["menu.edit"] });
+    await t.d.addPerson(t.admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    const d2 = restart(t, { roles: { ...ROLES, staff: ["menu.edit"], baker: ["hot.press"] } });
     const { roles } = await d2.listRoles(t.admin);
-    assert.deepEqual(roles.find((r) => r.name === "staff")?.permissions, ["menu.edit"]);
+    assert.deepEqual(roles.find((r) => r.name === "baker"), { name: "baker", permissions: ["hot.press"], members: 0, source: "code", editable: false });
+    assert.deepEqual((await reload(d2, STAFF, t.tick)).permissions, ["menu.edit"]);
   });
 
-  test("a deleted seed stays deleted after a restart; a new seed is added", async () => {
+  test("removing a permission from the catalog revokes it from run-time roles", async () => {
     const t = await managed();
-    await t.d.deleteRole(t.admin, "tablet");
-    const d2 = restart(t, { roles: { ...ROLES, baker: ["menu.edit"] } });
-    const names = (await d2.listRoles(t.admin)).roles.map((r) => r.name);
-    assert.deepEqual(names, ["baker", "owner", "staff"]);
-  });
-
-  test("removing a permission from the catalog revokes it everywhere", async () => {
-    const t = await managed();
-    await t.d.addPerson(t.admin, { phone: OWNER, name: "Olive", roles: ["owner"] });
+    await t.d.createRole(t.admin, { name: "planner", permissions: ["hours.edit", "menu.edit"] });
+    await t.d.addPerson(t.admin, { phone: OWNER, name: "Pat", roles: ["planner"] });
     const { "hours.edit": _, ...smaller } = CATALOG;
     const d2 = restart(t, { permissions: smaller, roles: {} });
-    const owner = await reload(d2, OWNER, t.tick);
-    assert.deepEqual(owner.permissions, ["doorman.team", "hot.press", "menu.edit"]);
+    assert.deepEqual((await reload(d2, OWNER, t.tick)).permissions, ["menu.edit"]);
   });
 });
 
@@ -112,7 +118,7 @@ describe("managed roles: changes", () => {
   test("a new role can be granted, and a change to it applies on the holder's next request", async () => {
     const { d, admin, tick } = await managed();
     const role = await d.createRole(admin, { name: "read-only", permissions: ["menu.edit"] });
-    assert.deepEqual(role, { name: "read-only", permissions: ["menu.edit"], members: 0, editable: true });
+    assert.deepEqual(role, { name: "read-only", permissions: ["menu.edit"], members: 0, source: "table", editable: true });
     await d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["read-only"] });
     const { session } = await signIn(d, STAFF, tick);
     assert.deepEqual((await d.session(session.id))?.principal.permissions, ["menu.edit"]);
@@ -124,26 +130,27 @@ describe("managed roles: changes", () => {
 
   test("names, permissions and duplicates are checked", async () => {
     const { d, admin } = await managed();
-    await rejects(d.createRole(admin, { name: "admin", permissions: [] }), "invalid");
+    await rejects(d.createRole(admin, { name: "admin", permissions: [] }), "conflict");
     await rejects(d.createRole(admin, { name: "Has Spaces", permissions: [] }), "invalid");
     await rejects(d.createRole(admin, { name: "cook", permissions: ["oven.use"] }), "invalid");
     await rejects(d.createRole(admin, { name: "owner", permissions: [] }), "conflict");
-    await rejects(d.updateRole(admin, "admin", { permissions: [] }), "not_found");
     await rejects(d.updateRole(admin, "nobody", { permissions: [] }), "not_found");
-    await rejects(d.deleteRole(admin, "admin"), "not_found");
+    await rejects(d.deleteRole(admin, "nobody"), "not_found");
   });
 
   test("a role held by anyone can't be deleted", async () => {
     const { d, admin } = await managed();
-    const staff = await d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    await rejects(d.deleteRole(admin, "staff"), "conflict");
-    await d.removeMember(admin, staff.id);
-    await d.deleteRole(admin, "staff");
-    assert.ok(!(await d.listRoles(admin)).roles.some((r) => r.name === "staff"));
+    await d.createRole(admin, { name: "baker", permissions: ["menu.edit"] });
+    const baker = await d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["baker"] });
+    await rejects(d.deleteRole(admin, "baker"), "conflict");
+    await d.removeMember(admin, baker.id);
+    await d.deleteRole(admin, "baker");
+    assert.ok(!(await d.listRoles(admin)).roles.some((r) => r.name === "baker"));
   });
 
   test("a role changed since it was read isn't overwritten", async () => {
     const { d, admin, store } = await managed();
+    await d.createRole(admin, { name: "baker", permissions: ["hot.press", "menu.edit"] });
     const realGet = store.get.bind(store);
     // Another manager's edit lands between this edit's read and its write.
     store.get = async (pk, sk) => {
@@ -154,8 +161,8 @@ describe("managed roles: changes", () => {
       }
       return i;
     };
-    await rejects(d.updateRole(admin, "staff", { permissions: ["hot.press"] }), "conflict");
-    assert.deepEqual((await realGet("ROLE", "staff"))?.permissions, ["menu.edit"]);
+    await rejects(d.updateRole(admin, "baker", { permissions: ["hot.press"] }), "conflict");
+    assert.deepEqual((await realGet("ROLE", "baker"))?.permissions, ["menu.edit"]);
   });
 });
 
@@ -164,6 +171,8 @@ describe("managed roles: you can only grant what you hold", () => {
   async function withManager() {
     const t = await managed();
     await t.d.createRole(t.admin, { name: "manager", permissions: ["doorman.roles", "doorman.team", "menu.edit"] });
+    await t.d.createRole(t.admin, { name: "planner", permissions: ["hours.edit", "menu.edit"] });
+    await t.d.createRole(t.admin, { name: "pastry", permissions: ["hot.press", "menu.edit"] });
     await t.d.addPerson(t.admin, { phone: OWNER, name: "Mo", roles: ["manager"] });
     const manager = await reload(t.d, OWNER, t.tick);
     return { ...t, manager };
@@ -178,18 +187,18 @@ describe("managed roles: you can only grant what you hold", () => {
 
   test("changing needs every permission in the old and the new definition", async () => {
     const { d, manager } = await withManager();
-    await rejects(d.updateRole(manager, "owner", { permissions: ["menu.edit"] }), "forbidden"); // old has hours.edit
-    await rejects(d.updateRole(manager, "staff", { permissions: ["hours.edit"] }), "forbidden"); // new has it
-    await rejects(d.updateRole(manager, "staff", { permissions: ["menu.edit"] }), "forbidden"); // old has hot.press
+    await rejects(d.updateRole(manager, "planner", { permissions: ["menu.edit"] }), "forbidden"); // old has hours.edit
+    await rejects(d.updateRole(manager, "pastry", { permissions: ["menu.edit"] }), "forbidden"); // old has hot.press
     await d.createRole(manager, { name: "menu", permissions: ["menu.edit"] });
+    await rejects(d.updateRole(manager, "menu", { permissions: ["hours.edit"] }), "forbidden"); // new has hours.edit
     await d.updateRole(manager, "menu", { permissions: ["doorman.team", "menu.edit"] });
   });
 
   test("deleting needs every permission in the role; the list says what's editable", async () => {
     const { d, manager } = await withManager();
-    await rejects(d.deleteRole(manager, "owner"), "forbidden");
+    await rejects(d.deleteRole(manager, "planner"), "forbidden");
     const editable = Object.fromEntries((await d.listRoles(manager)).roles.map((r) => [r.name, r.editable]));
-    assert.deepEqual(editable, { manager: true, owner: false, staff: false, tablet: false });
+    assert.deepEqual(editable, { manager: true, owner: false, pastry: false, planner: false, staff: false, tablet: false });
   });
 
   test("doorman.team alone can list roles (to offer them) but not change them", async () => {
@@ -210,8 +219,9 @@ describe("managed roles: you can only grant what you hold", () => {
     await d.createRole(admin, { name: "greeter", permissions: [] });
     const m = await d.addPerson(admin, { phone: STAFF, name: "Gail", roles: ["greeter"] });
     assert.deepEqual(m.roles, ["greeter"]);
-    await d.deleteRole(admin, "tablet");
-    await rejects(d.updateMember(admin, m.id, { roles: ["tablet"] }), "invalid");
+    await d.createRole(admin, { name: "temp", permissions: [] });
+    await d.deleteRole(admin, "temp");
+    await rejects(d.updateMember(admin, m.id, { roles: ["temp"] }), "invalid");
     const p: Principal = (await signIn(d, STAFF, tick)).principal;
     assert.deepEqual(p.roles, ["greeter"]);
   });

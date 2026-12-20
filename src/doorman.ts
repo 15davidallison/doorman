@@ -44,7 +44,9 @@ export interface ManagedRole {
   permissions: string[];
   /** How many principals hold it. A role that anyone holds can't be deleted. */
   members: number;
-  /** False when the viewer can't change or delete it (they lack `doorman.roles` or a permission in it). */
+  /** `code`: declared in the app's `roles`, changed only by a deploy. `table`: created at run time. */
+  source: "code" | "table";
+  /** False for code roles, and when the viewer lacks `doorman.roles` or a permission in it. */
   editable: boolean;
 }
 
@@ -72,7 +74,7 @@ export interface DoormanOptions {
   testSignIn?: boolean;
   /**
    * The app's roles. "admin" is built in (every permission) and can't be redefined or granted. With `permissions`,
-   * these are seeds: each is written to the table once, if missing, and from then on the table's copy counts.
+   * these stay authoritative: they can't be changed or deleted at run time, and a deploy changes them.
    */
   roles: RoleMap;
   /**
@@ -270,36 +272,17 @@ export function createDoorman(opts: DoormanOptions) {
   /** A stored role's permissions, minus any the catalog no longer lists (removing one from code revokes it). */
   const effective = (v: unknown) => [...new Set(strings(v).filter((p) => p === "*" || own(catalog, p)))].sort();
 
-  /**
-   * Writes each seed role from code that hasn't been seeded before, once per process. `SETTINGS`/`roles` records
-   * which names were seeded, so a seed role someone deleted stays deleted.
-   */
-  let seeded: Promise<void> | undefined;
-  const seedRoles = () => {
-    seeded ??= (async () => {
-      const done = new Set(strings((await store.get("SETTINGS", "roles"))?.seeded));
-      const todo = Object.keys(opts.roles).filter((r) => !done.has(r));
-      if (todo.length === 0) return;
-      for (const r of todo) {
-        const item = { pk: "ROLE", sk: r, permissions: effective(opts.roles[r]), rev: randomUUID(), createdAt: now() };
-        await store.put(item, { ifAbsent: true });
-      }
-      await store.put({ pk: "SETTINGS", sk: "roles", seeded: [...done, ...todo].sort() });
-    })().catch((e) => {
-      seeded = undefined; // try again on the next request
-      throw e;
-    });
-    return seeded;
-  };
+  const inCode = (name: string) => own(roles, name); // the app's roles and "admin"
 
-  /** The roles in force: from code, or (managed) from the table, plus "admin". Read fresh on every call. */
+  /**
+   * The roles in force: the code's, plus (managed) those created at run time, read fresh on every call. A table role
+   * with a code role's name is ignored: code wins.
+   */
   async function currentRoles(): Promise<RoleMap> {
     if (!managed) return roles;
-    await seedRoles();
-    const rm: Record<string, string[]> = {};
-    for (const i of await store.query("ROLE")) if (i.sk !== ADMIN_ROLE) rm[i.sk] = effective(i.permissions);
-    rm[ADMIN_ROLE] = ["*"];
-    return rm;
+    const rm: Record<string, readonly string[]> = {};
+    for (const i of await store.query("ROLE")) if (!inCode(i.sk)) rm[i.sk] = effective(i.permissions);
+    return { ...rm, ...roles };
   }
 
   /**
@@ -778,8 +761,19 @@ export function createDoorman(opts: DoormanOptions) {
     name,
     permissions,
     members,
-    editable: can(actor, ROLES_PERMISSION) && holdsAll(actor.permissions, permissions),
+    source: inCode(name) ? "code" : "table",
+    editable: !inCode(name) && can(actor, ROLES_PERMISSION) && holdsAll(actor.permissions, permissions),
   });
+
+  /** A run-time role, for a change or delete. Code roles (and "admin") are refused. */
+  async function tableRole(name: string) {
+    if (typeof name === "string" && inCode(name)) {
+      throw new DoormanError("forbidden", "this role is defined in the app's code: change it there");
+    }
+    const cur = await store.get("ROLE", String(name));
+    if (!cur) throw new DoormanError("not_found", "no such role");
+    return cur;
+  }
 
   /** Principals holding each role (configured admins' built-in role aside). */
   async function roleHolders(): Promise<Map<string, number>> {
@@ -814,12 +808,10 @@ export function createDoorman(opts: DoormanOptions) {
     requireManaged();
     requireRolesPermission(actor);
     const name = typeof input.name === "string" ? input.name.trim() : "";
-    if (!ROLE_NAME_RE.test(name) || name === ADMIN_ROLE) {
-      throw new DoormanError("invalid", 'role names are 1-40 of a-z, 0-9, ".", "_", "-", and not "admin"');
-    }
+    if (!ROLE_NAME_RE.test(name)) throw new DoormanError("invalid", 'role names are 1-40 of a-z, 0-9, ".", "_", "-"');
+    if (inCode(name)) throw new DoormanError("conflict", "that role already exists");
     const permissions = checkRolePermissions(input.permissions);
     if (!holdsAll(actor.permissions, permissions)) throw new DoormanError("forbidden", "you can't grant every permission in it");
-    await seedRoles(); // so a seed can't later overwrite this name
     const item = { pk: "ROLE", sk: name, permissions, rev: randomUUID(), createdAt: now(), createdBy: actor.id };
     if (!(await store.put(item, { ifAbsent: true }))) throw new DoormanError("conflict", "that role already exists");
     log("role.created", { by: actor.id, role: name, permissions });
@@ -834,8 +826,7 @@ export function createDoorman(opts: DoormanOptions) {
     requireManaged();
     requireRolesPermission(actor);
     const permissions = checkRolePermissions(input.permissions);
-    const cur = name === ADMIN_ROLE ? undefined : await store.get("ROLE", String(name));
-    if (!cur) throw new DoormanError("not_found", "no such role");
+    const cur = await tableRole(name);
     if (!holdsAll(actor.permissions, [...effective(cur.permissions), ...permissions])) {
       throw new DoormanError("forbidden", "you can't change this role");
     }
@@ -855,8 +846,7 @@ export function createDoorman(opts: DoormanOptions) {
   async function deleteRole(actor: Principal | null | undefined, name: string) {
     requireManaged();
     requireRolesPermission(actor);
-    const cur = name === ADMIN_ROLE ? undefined : await store.get("ROLE", String(name));
-    if (!cur) throw new DoormanError("not_found", "no such role");
+    const cur = await tableRole(name);
     if (!holdsAll(actor.permissions, effective(cur.permissions))) throw new DoormanError("forbidden", "you can't delete this role");
     const held = (await roleHolders()).get(cur.sk) ?? 0;
     if (held > 0) throw new DoormanError("conflict", `${held} member${held === 1 ? " holds" : "s hold"} this role`);
@@ -940,7 +930,7 @@ export function createDoorman(opts: DoormanOptions) {
     createRole,
     updateRole,
     deleteRole,
-    /** The roles an app declared, plus "admin". With managed roles these are only the seeds: see `listRoles`. */
+    /** The roles an app declared in code, plus "admin". With managed roles, `listRoles` adds the run-time ones. */
     roles: Object.freeze({ ...roles }),
     /** True when a permissions catalog turned on managed roles. */
     managedRoles: managed,

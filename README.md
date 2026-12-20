@@ -190,23 +190,24 @@ const doorman = createDoorman({
     "orders.refund": "Refund an order",
   },
   roles: {
-    // Seeds: each is written to the table once, if missing. After that, the table's copy counts.
+    // Code roles: listed with the rest, but changed only here, by a deploy.
     owner: ["doorman.team", "doorman.roles", "menu.edit", "orders.view", "orders.refund"],
     staff: ["menu.edit", "orders.view"],
   },
 });
 ```
 
-- Roles then live in the table. A seed is written once: changing it in code later doesn't overwrite edits, and a seed
-  someone deleted isn't written again.
+- **The roles in code stay authoritative.** They're listed as `source: "code"`, can't be changed or deleted at run time,
+  and their names can't be reused. A deploy changes them. Roles people create at run time are `source: "table"` and live
+  in the table. If a later deploy adds a code role with the same name as a table role, the code role wins.
 - A role may hold only catalog permissions, or `"*"`. `doorman.team` and `doorman.roles` are always in the catalog.
   **Taking a permission out of the catalog revokes it** from every role.
 - **`doorman.roles`** lets someone list, create, change and delete roles: `GET /roles` (roles with their member counts,
   plus the catalog), `POST /roles`, `PATCH /roles/:name`, `DELETE /roles/:name`. `doorman.team` alone may list them,
   so a team screen can offer roles to grant.
-- **Grant only what you hold**, for roles too: creating or deleting a role needs every permission in it, and changing
-  one needs every permission in both the old and the new definition. Each role in the list says whether you may edit
-  it. A role that anyone holds can't be deleted. A change applies on each holder's next request.
+- **Grant only what you hold**, for run-time roles too: creating or deleting a role needs every permission in it, and
+  changing one needs every permission in both the old and the new definition. Each role in the list says whether you
+  may edit it. A role that anyone holds can't be deleted. A change applies on each holder's next request.
 - Edits are conditional: if someone else changed a role after you loaded it, yours is refused with `409` (reload and
   try again).
 - `admin` stays built in and can't be created, changed or granted.

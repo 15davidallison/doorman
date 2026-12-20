@@ -5,9 +5,10 @@
 Two opt-in features. Apps that use neither keep working unchanged; table schema version 2 adds items and rewrites
 nothing (`docs/schema.md`).
 
-- **Managed roles.** Pass a permission catalog (`permissions: { "menu.edit": "Change the menu", … }`) and roles live
-  in the table: the `roles` in code become seeds, written once if missing. The new permission `doorman.roles` lets
-  someone list, create, change and delete roles (`listRoles`, `createRole`, `updateRole`, `deleteRole`; routes under
+- **Managed roles.** Pass a permission catalog (`permissions: { "menu.edit": "Change the menu", … }`) and people can
+  create roles at run time, stored in the table. The `roles` in code stay authoritative: listed as `source: "code"`,
+  never changed or deleted at run time, changed by a deploy. The new permission `doorman.roles` lets someone list,
+  create, change and delete run-time roles (`listRoles`, `createRole`, `updateRole`, `deleteRole`; routes under
   `/roles`; `client.roles`; React `useRoles`). A role may hold only catalog permissions or `"*"`. You can create,
   change or delete only a role whose permissions you all hold (both old and new, for a change), and a role anyone holds
   can't be deleted. Changes apply on each holder's next request. Taking a permission out of the catalog revokes it
