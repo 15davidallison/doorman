@@ -63,8 +63,6 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
         (await call<{ member: TeamMember }>("PATCH", `/team/${enc(id)}`, input)).member,
       remove: (id: string) => call<{ ok: true }>("DELETE", `/team/${enc(id)}`),
       signOutEverywhere: (id: string) => call<{ ok: true }>("POST", `/team/${enc(id)}/sign-out`),
-      addIdentity: async (id: string, identity: string) =>
-        (await call<{ member: TeamMember }>("POST", `/team/${enc(id)}/identities`, { identity })).member,
       removeIdentity: async (id: string, identity: string) =>
         (await call<{ member: TeamMember }>("DELETE", `/team/${enc(id)}/identities/${enc(identity)}`)).member,
     },

@@ -43,7 +43,7 @@ function app(over: Parameters<typeof setup>[0] = {}) {
       if (v === "" || /Max-Age=0/i.test(sc)) delete cookies[k];
       else cookies[k] = v;
     }
-    return { status: r.status, body: (await r.json()) as Record<string, unknown>, setCookie: r.headers.getSetCookie() };
+    return { status: r.status, body: (await r.json().catch(() => ({}))) as Record<string, unknown>, setCookie: r.headers.getSetCookie() };
   }
   const signIn = async (phone: string) => {
     t.tick(31_000);
@@ -160,16 +160,15 @@ describe("hono routes: identities and managed roles", () => {
     assert.equal((await a.call("GET", "/api/menu")).body.who, "Gita");
   });
 
-  test("identities are linked and unlinked through the team routes", async () => {
+  test("identities are unlinked through the team routes; there's no route to link one to someone else", async () => {
     const a = app();
     await a.signIn(ADMIN);
-    const m = (await a.call("POST", "/api/auth/team", { phone: STAFF, name: "Sam", roles: ["staff"] })).body.member as { id: string };
-    const linked = await a.call("POST", `/api/auth/team/${m.id}/identities`, { identity: "github:42" });
-    assert.equal(linked.status, 201);
+    const m = (await a.call("POST", "/api/auth/team", { phone: STAFF, identities: ["github:42"], name: "Sam", roles: ["staff"] })).body
+      .member as { id: string };
+    assert.equal((await a.call("POST", `/api/auth/team/${m.id}/identities`, { identity: "github:43" })).status, 404);
     const unlinked = await a.call("DELETE", `/api/auth/team/${m.id}/identities/${encodeURIComponent("github:42")}`);
     assert.equal(unlinked.status, 200);
     assert.deepEqual((unlinked.body.member as { identities: string[] }).identities, []);
-    assert.equal((await a.call("POST", `/api/auth/team/${m.id}/identities`, { identity: "bad" })).status, 400);
   });
 
   test("role routes exist only with a permissions catalog", async () => {

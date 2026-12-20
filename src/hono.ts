@@ -198,10 +198,6 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
     await d.signOutEverywhere(c.get("principal"), c.req.param("id"));
     return c.json({ ok: true });
   });
-  routes.post("/team/:id/identities", async (c) => {
-    const m = await d.addIdentity(c.get("principal"), c.req.param("id"), str((await body(c)).identity));
-    return c.json({ member: m }, 201);
-  });
   routes.delete("/team/:id/identities/:identity", async (c) => {
     return c.json({ member: await d.removeIdentity(c.get("principal"), c.req.param("id"), c.req.param("identity")) });
   });

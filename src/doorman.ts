@@ -532,17 +532,41 @@ export function createDoorman(opts: DoormanOptions) {
     if (!identity) throw new DoormanError("invalid", "not a valid identity");
     const t = await loadPrincipal(principal.id);
     if (!t) throw new DoormanError("not_found", "no such member");
-    await addIdentityTo(t.item, t.principal, identity);
-    log("team.identity_linked", { by: principal.id, principal: principal.id, provider: providerOf(identity) });
+    if (t.principal.kind !== "person") throw new DoormanError("invalid", "only people can have linked identities");
+    const id = t.principal.id;
+    // The link first, then the list: the list never names an identity that doesn't sign this person in, so the
+    // "only way in" check in removeIdentity can trust it.
+    const mine = (await store.get("IDENTITY", identity))?.principalId === id;
+    if (!mine) {
+      if (strings(t.item.identities).length >= MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
+      if (!(await link("IDENTITY", identity, id))) throw new DoormanError("conflict", "that identity is already on the team");
+    }
+    const added = await changeIdentities(id, (ids) => {
+      if (ids.includes(identity)) return undefined;
+      if (ids.length >= MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
+      return [...ids, identity];
+    }).catch(async (e) => {
+      if (!mine) await unlink("IDENTITY", identity, id);
+      throw e;
+    });
+    if (added) log("team.identity_linked", { by: id, principal: id, provider: providerOf(identity) });
   }
 
-  async function addIdentityTo(item: Item, p: Principal, identity: string) {
-    if (p.kind !== "person") throw new DoormanError("invalid", "only people can have linked identities");
-    const ids = strings(item.identities);
-    if (ids.includes(identity)) return;
-    if (ids.length >= MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
-    if (!(await link("IDENTITY", identity, p.id))) throw new DoormanError("conflict", "that identity is already on the team");
-    await store.update("PRINCIPAL", p.id, { identities: [...ids, identity].sort() });
+  /**
+   * Rewrites a principal's identity list with `change` (undefined: nothing to change), conditional on the list's
+   * revision, re-reading and retrying when another write got there first. Returns whether it wrote.
+   */
+  async function changeIdentities(id: string, change: (ids: string[], item: Item) => string[] | undefined) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const item = await store.get("PRINCIPAL", id);
+      if (!item) throw new DoormanError("not_found", "no such member");
+      const next = change(strings(item.identities), item);
+      if (!next) return false;
+      const rev = item.identitiesRev;
+      const cond = typeof rev === "string" ? { equals: { field: "identitiesRev", value: rev } } : { lacks: "identitiesRev" };
+      if (await store.update("PRINCIPAL", id, { identities: next.sort(), identitiesRev: randomUUID() }, cond)) return true;
+    }
+    throw new DoormanError("conflict", "the member changed meanwhile: try again");
   }
 
   // ---------- sessions ----------
@@ -679,17 +703,6 @@ export function createDoorman(opts: DoormanOptions) {
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 
-  /** Links an identity (e.g. `github:12345`, verified or looked up by your app) to a member you can change. */
-  async function addIdentity(actor: Principal | null | undefined, id: string, identity: string) {
-    requireTeam(actor);
-    const parsed = parseIdentity(identity);
-    if (!parsed) throw new DoormanError("invalid", "not a valid identity");
-    const { item, principal } = await editableTarget(actor, id);
-    await addIdentityTo(item, principal, parsed);
-    log("team.identity_linked", { by: actor.id, principal: id, provider: providerOf(parsed) });
-    return member(actor, (await loadPrincipal(id))?.principal as Principal);
-  }
-
   /**
    * Unlinks an identity: from yourself, or from a member you can change. Refused when it's their only way to sign
    * in (no phone and no other identity): remove the member instead.
@@ -703,14 +716,19 @@ export function createDoorman(opts: DoormanOptions) {
       t = await editableTarget(actor, id);
     }
     if (!t) throw new DoormanError("not_found", "no such member");
-    const ids = strings(t.item.identities);
-    if (!ids.includes(identity)) throw new DoormanError("not_found", "no such identity");
-    if (!t.principal.phone && ids.length === 1) {
-      throw new DoormanError("conflict", "that's their only way to sign in");
-    }
-    // Link first, as in removeMember: a failure after it leaves an identity listed that no longer signs anyone in.
+    const linked = (await store.get("IDENTITY", String(identity)))?.principalId === id;
+    // The list first, conditionally, with the "only way in" check inside the same write: of two removes at once,
+    // the second re-reads and sees the first. Then the link. A link left behind by a failure in between (or by an
+    // add that didn't finish) isn't listed but still counts here, so a retry removes it.
+    await changeIdentities(id, (ids, item) => {
+      if (!ids.includes(identity)) {
+        if (linked) return undefined;
+        throw new DoormanError("not_found", "no such identity");
+      }
+      if (typeof item.phone !== "string" && ids.length === 1) throw new DoormanError("conflict", "that's their only way to sign in");
+      return ids.filter((i) => i !== identity);
+    });
     await unlink("IDENTITY", identity, id);
-    await store.update("PRINCIPAL", id, { identities: ids.filter((i) => i !== identity) });
     log("team.identity_unlinked", { by: actor.id, principal: id, provider: providerOf(identity) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
@@ -810,6 +828,12 @@ export function createDoorman(opts: DoormanOptions) {
     const name = typeof input.name === "string" ? input.name.trim() : "";
     if (!ROLE_NAME_RE.test(name)) throw new DoormanError("invalid", 'role names are 1-40 of a-z, 0-9, ".", "_", "-"');
     if (inCode(name)) throw new DoormanError("conflict", "that role already exists");
+    // A name some members still hold (a role since removed from code, or a grant that raced a delete) would give
+    // them the new role's permissions without anyone granting it.
+    const held = (await roleHolders()).get(name) ?? 0;
+    if (held > 0) {
+      throw new DoormanError("conflict", `${held} member${held === 1 ? " still holds" : "s still hold"} a role by that name: change their roles first`);
+    }
     const permissions = checkRolePermissions(input.permissions);
     if (!holdsAll(actor.permissions, permissions)) throw new DoormanError("forbidden", "you can't grant every permission in it");
     const item = { pk: "ROLE", sk: name, permissions, rev: randomUUID(), createdAt: now(), createdBy: actor.id };
@@ -924,7 +948,6 @@ export function createDoorman(opts: DoormanOptions) {
     pairingStatus,
     signInWith,
     linkIdentity,
-    addIdentity,
     removeIdentity,
     listRoles,
     createRole,

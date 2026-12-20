@@ -109,7 +109,6 @@ export function useTeam(client: DoormanClient) {
     update: act(client.team.update),
     remove: act(client.team.remove),
     signOutEverywhere: act(client.team.signOutEverywhere),
-    addIdentity: act(client.team.addIdentity),
     removeIdentity: act(client.team.removeIdentity),
     approvePairing: act(client.pair.approve),
   };

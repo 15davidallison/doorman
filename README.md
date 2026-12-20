@@ -207,7 +207,9 @@ const doorman = createDoorman({
   so a team screen can offer roles to grant.
 - **Grant only what you hold**, for run-time roles too: creating or deleting a role needs every permission in it, and
   changing one needs every permission in both the old and the new definition. Each role in the list says whether you
-  may edit it. A role that anyone holds can't be deleted. A change applies on each holder's next request.
+  may edit it. A role that anyone holds can't be deleted, and a new role can't take a name that anyone still holds
+  (for example from a role since removed from code): change their roles first, so nobody picks up permissions that
+  weren't granted to them. A change applies on each holder's next request.
 - Edits are conditional: if someone else changed a role after you loaded it, yours is refused with `409` (reload and
   try again).
 - `admin` stays built in and can't be created, changed or granted.
@@ -234,12 +236,15 @@ app.get("/api/github/callback", async (c) => {
 
 - An identity nobody on the team has is refused (`unknown_identity`) and creates nothing.
 - **Add people** with a phone, identities, or both: `POST /team` with `{ "identities": ["github:12345"], "name": …,
-  "roles": […] }`. Link or unlink identities on a member you can change: `POST /team/:id/identities`,
-  `DELETE /team/:id/identities/:identity`. You can't unlink someone's only way in (no phone, one identity): remove them
-  instead.
-- **Link your own**: the team API can't change you (or an admin), so call `doorman.linkIdentity(principal, "github",
-  id)` from a route where the signed-in person has just verified that identity, e.g. the same OAuth callback reached
-  while signed in. Anyone may unlink their own identities, except their only way in.
+  "roles": […] }`.
+- **Existing members link their own** identities, never a manager for them: a manager who could attach an identity
+  they control to someone else's account could sign in as that person. Call `doorman.linkIdentity(principal,
+  "github", id)` from a route where the signed-in person has just verified that identity, e.g. an OAuth callback
+  started from a "Link GitHub" button. Carry that intent in the OAuth `state`, so a sign-in on a device where someone
+  else is still signed in never links to their account.
+- **Unlinking:** anyone may unlink their own identities, and a manager may unlink them from a member they can change
+  (`DELETE /team/:id/identities/:identity`). Someone's only way in (no phone, one identity) can't be unlinked: remove
+  the member instead.
 - An identity on a configured admin works only while their number is in `admins`.
 - Devices and test principals can't have identities.
 

@@ -5,7 +5,7 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 
 | `pk` | `sk` | Attributes | Expires |
 |---|---|---|---|
-| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `identities`? (list of `<provider>:<subject>`), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never |
+| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `identities`? (list of `<provider>:<subject>`), `identitiesRev`? (random, changes with every write of `identities`), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never |
 | `PHONE` | E.164 number | `principalId` | never |
 | `IDENTITY` | `<provider>:<subject>`, e.g. `github:12345` | `principalId` | never |
 | `ROLE` | role name | `permissions` (list), `rev` (random, changes on every write), `createdAt`, `createdBy`?, `updatedAt`?, `updatedBy`? | never |
@@ -29,8 +29,11 @@ Times other than `expires` are epoch milliseconds.
   conditional delete), so one code yields one device and one session.
 - The `admin` role is never stored: it comes from configuration, so `roles` lists only the app's own roles.
 - `IDENTITY` items work like `PHONE` items: unique per app, written after the principal and deleted before it. The
-  principal's `identities` list is for display and clean-up; the `IDENTITY` items decide who signs in. A person may
-  have a phone, identities, or both (never neither); devices and test principals have no identities.
+  `IDENTITY` items decide who signs in; the principal's `identities` list is for display, clean-up and the "only way
+  in" check. Writes of the list are conditional on `identitiesRev`. Linking writes the `IDENTITY` item before the
+  list and unlinking writes the list before deleting the item, so the list never names an identity that doesn't sign
+  the person in. A person may have a phone, identities, or both (never neither); devices and test principals have no
+  identities.
 - `ROLE` items exist only with managed roles (a permissions catalog), and only for roles created at run time: the
   app's roles in code are never stored, and a `ROLE` item with a code role's name is ignored. Role edits and deletes
   are conditional on `rev`. A role's permissions that the
@@ -38,7 +41,7 @@ Times other than `expires` are epoch milliseconds.
 
 ## Version history
 
-- **2** (v0.2.0): adds `IDENTITY`, `ROLE` and `PRINCIPAL.identities`; `PRINCIPAL.phone` becomes
+- **2** (v0.2.0): adds `IDENTITY`, `ROLE`, `PRINCIPAL.identities` and `PRINCIPAL.identitiesRev`; `PRINCIPAL.phone` becomes
   optional for people. Nothing is rewritten. v0.1 releases read a version 2 table, ignoring the new items, so a
   rollback keeps working (run-time roles then grant nothing; identity-only people can't sign in).
 - **1** (v0.1.0): first version.

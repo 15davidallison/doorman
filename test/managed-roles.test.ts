@@ -226,3 +226,24 @@ describe("managed roles: you can only grant what you hold", () => {
     assert.deepEqual(p.roles, ["greeter"]);
   });
 });
+
+describe("managed roles: names still held", () => {
+  test("a role removed from code can't be recreated while members still hold its name", async () => {
+    const t = await managed();
+    await t.d.addPerson(t.admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    const { staff: _, ...withoutStaff } = ROLES;
+    const d2 = restart(t, { roles: withoutStaff });
+    assert.deepEqual((await reload(d2, STAFF, t.tick)).permissions, []);
+    await rejects(d2.createRole(t.admin, { name: "staff", permissions: ["*"] }), "conflict");
+    assert.deepEqual((await reload(d2, STAFF, t.tick)).permissions, [], "no permissions picked up");
+  });
+
+  test("once their roles are changed, the name is free again", async () => {
+    const t = await managed();
+    const m = await t.d.addPerson(t.admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    const { staff: _, ...withoutStaff } = ROLES;
+    const d2 = restart(t, { roles: withoutStaff });
+    await d2.updateMember(t.admin, m.id, { roles: ["tablet"] });
+    await d2.createRole(t.admin, { name: "staff", permissions: ["menu.edit"] });
+  });
+});

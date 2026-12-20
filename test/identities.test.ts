@@ -93,24 +93,30 @@ describe("linked identities: team", () => {
     assert.ok((await signIn(d, OWNER, tick)).ok);
   });
 
-  test("a manager links and unlinks identities on members they can change", async () => {
+  test("a manager can't link an identity to an existing member, so they can't sign in as them", async () => {
     const { d, admin, tick } = await withAdmin();
-    const owner = await d.addPerson(admin, { phone: OWNER, name: "Olive", roles: ["owner"] });
+    await d.addPerson(admin, { phone: OWNER, name: "Olive", roles: ["owner"] });
     const staff = await d.addPerson(admin, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    const ownerP = (await signIn(d, OWNER, tick)).principal;
+    const owner = (await signIn(d, OWNER, tick)).principal;
+    assert.equal("addIdentity" in d, false);
+    // linkIdentity only ever links to the caller themselves.
+    await d.linkIdentity(owner, "github", "42");
+    const r = await d.signInWith("github", "42");
+    assert.ok(r.ok);
+    assert.equal(r.principal.id, owner.id);
+    assert.notEqual(r.principal.id, staff.id);
+  });
 
-    const m = await d.addIdentity(ownerP, staff.id, "github:42");
-    assert.deepEqual(m.identities, ["github:42"]);
-    assert.ok((await d.signInWith("github", "42")).ok);
-
-    await rejects(d.addIdentity(ownerP, owner.id, "github:43"), "forbidden"); // themselves: use linkIdentity
-    await rejects(d.addIdentity(ownerP, admin.id, "github:43"), "forbidden"); // an admin
-    await rejects(d.addIdentity(ownerP, staff.id, "nope"), "invalid");
-
-    const after = await d.removeIdentity(ownerP, staff.id, "github:42");
+  test("a manager unlinks identities on members they can change", async () => {
+    const { d, admin, tick } = await withAdmin();
+    await d.addPerson(admin, { phone: OWNER, name: "Olive", roles: ["owner"] });
+    const staff = await d.addPerson(admin, { phone: STAFF, identities: ["github:42"], name: "Sam", roles: ["staff"] });
+    const owner = (await signIn(d, OWNER, tick)).principal;
+    await rejects(d.removeIdentity(owner, admin.id, "github:1"), "forbidden"); // an admin
+    const after = await d.removeIdentity(owner, staff.id, "github:42");
     assert.deepEqual(after.identities, []);
     assert.deepEqual(await d.signInWith("github", "42"), { ok: false, error: "unknown_identity" });
-    await rejects(d.removeIdentity(ownerP, staff.id, "github:42"), "not_found");
+    await rejects(d.removeIdentity(owner, staff.id, "github:42"), "not_found");
   });
 
   test("someone can unlink their own identity, but not their only way in", async () => {
@@ -138,10 +144,48 @@ describe("linked identities: team", () => {
     const { d, admin } = await withAdmin();
     const { code } = await d.startPairing(IP);
     const device = await d.approvePairing(admin, code, { name: "Tablet", roles: ["tablet"] });
-    await rejects(d.addIdentity(admin, device.id, "github:30"), "invalid");
+    const deviceP = { id: device.id, kind: "device" as const, name: "Tablet", roles: ["tablet"], permissions: ["hot.press"] };
+    await rejects(d.linkIdentity(deviceP, "github", "30"), "invalid");
     await d.addPerson(admin, { identities: ["github:31"], name: "Ida", roles: ["staff"] });
     const team = await d.listTeam(admin);
     assert.deepEqual(team.find((t) => t.name === "Ida")?.identities, ["github:31"]);
     assert.deepEqual(team.find((t) => t.name === "Tablet")?.identities, []);
+  });
+});
+
+describe("linked identities: concurrent changes", () => {
+  test("two links at once both end up listed, and both can be removed", async () => {
+    const { d, admin } = await withAdmin();
+    await Promise.all([d.linkIdentity(admin, "github", "1"), d.linkIdentity(admin, "gitlab", "1")]);
+    const me = (await d.listTeam(admin)).find((m) => m.id === admin.id);
+    assert.deepEqual(me?.identities, ["github:1", "gitlab:1"]);
+    await d.removeIdentity(admin, admin.id, "github:1");
+    await d.removeIdentity(admin, admin.id, "gitlab:1");
+    assert.deepEqual(await d.signInWith("gitlab", "1"), { ok: false, error: "unknown_identity" });
+  });
+
+  test("two removes at once can't take away someone's last way in", async () => {
+    const { d, admin } = await withAdmin();
+    const m = await d.addPerson(admin, { identities: ["github:10", "gitlab:10"], name: "Gil", roles: ["staff"] });
+    const results = await Promise.allSettled([
+      d.removeIdentity(admin, m.id, "github:10"),
+      d.removeIdentity(admin, m.id, "gitlab:10"),
+    ]);
+    assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+    assert.ok(failed.reason instanceof DoormanError && failed.reason.code === "conflict");
+    const left = (await d.listTeam(admin)).find((t) => t.id === m.id)?.identities ?? [];
+    assert.equal(left.length, 1);
+    assert.ok((await d.signInWith(left[0].split(":")[0], "10")).ok, "the remaining identity still signs them in");
+  });
+
+  test("a link left out of the list by an unfinished change can still be removed", async () => {
+    const { d, admin, store } = await withAdmin();
+    await d.linkIdentity(admin, "github", "5");
+    // As if a remove stopped after updating the list, before deleting the link.
+    await store.update("PRINCIPAL", admin.id, { identities: [] });
+    assert.ok((await d.signInWith("github", "5")).ok);
+    await d.removeIdentity(admin, admin.id, "github:5");
+    assert.deepEqual(await d.signInWith("github", "5"), { ok: false, error: "unknown_identity" });
   });
 });
