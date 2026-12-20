@@ -52,11 +52,12 @@ describe("managed roles: configuration", () => {
     assert.throws(() => setup({ permissions: { "menu.edit": "" } }), /description/);
     assert.throws(() => setup({ permissions: { "*": "everything" } }), /permission "\*"/);
   });
-  test("doorman.team and doorman.roles are in every catalog", () => {
+  test("doorman.team, doorman.roles.view and doorman.roles.edit are in every catalog", () => {
     const { d } = setup({ permissions: CATALOG });
     assert.ok(d.managedRoles);
     assert.ok(d.catalog["doorman.team"]);
-    assert.ok(d.catalog["doorman.roles"]);
+    assert.ok(d.catalog["doorman.roles.view"]);
+    assert.ok(d.catalog["doorman.roles.edit"]);
     assert.equal(d.catalog["menu.edit"], "Change the menu");
   });
   test("without a catalog, roles are fixed and the roles API isn't there", async () => {
@@ -166,39 +167,63 @@ describe("managed roles: changes", () => {
   });
 });
 
-describe("managed roles: you can only grant what you hold", () => {
-  /** A manager who may edit roles and the team, and edit the menu, but not hours. */
-  async function withManager() {
+describe("managed roles: who may see and edit them", () => {
+  /** An editor trusted with roles, who holds nothing else, and a viewer who may only look. */
+  async function withEditorAndViewer() {
     const t = await managed();
-    await t.d.createRole(t.admin, { name: "manager", permissions: ["doorman.roles", "doorman.team", "menu.edit"] });
+    await t.d.createRole(t.admin, { name: "role-editor", permissions: ["doorman.roles.edit"] });
+    await t.d.createRole(t.admin, { name: "role-viewer", permissions: ["doorman.roles.view"] });
     await t.d.createRole(t.admin, { name: "planner", permissions: ["hours.edit", "menu.edit"] });
-    await t.d.createRole(t.admin, { name: "pastry", permissions: ["hot.press", "menu.edit"] });
-    await t.d.addPerson(t.admin, { phone: OWNER, name: "Mo", roles: ["manager"] });
-    const manager = await reload(t.d, OWNER, t.tick);
-    return { ...t, manager };
+    await t.d.addPerson(t.admin, { phone: OWNER, name: "Eve", roles: ["role-editor"] });
+    await t.d.addPerson(t.admin, { phone: THIRD, name: "Vic", roles: ["role-viewer"] });
+    const editor = await reload(t.d, OWNER, t.tick);
+    const viewer = await reload(t.d, THIRD, t.tick);
+    return { ...t, editor, viewer };
   }
 
-  test("creating needs every permission in the role", async () => {
-    const { d, manager } = await withManager();
-    await d.createRole(manager, { name: "menu", permissions: ["menu.edit"] });
-    await rejects(d.createRole(manager, { name: "hours", permissions: ["hours.edit"] }), "forbidden");
-    await rejects(d.createRole(manager, { name: "all", permissions: ["*"] }), "forbidden");
+  test("doorman.roles.edit edits any run-time role, whatever the editor holds", async () => {
+    const { d, editor } = await withEditorAndViewer();
+    await d.createRole(editor, { name: "all", permissions: ["*"] });
+    await d.updateRole(editor, "planner", { permissions: ["menu.edit"] });
+    await d.deleteRole(editor, "all");
+    const editable = Object.fromEntries((await d.listRoles(editor)).roles.map((r) => [r.name, r.editable]));
+    assert.deepEqual(editable, {
+      owner: false, // code roles never
+      planner: true,
+      "role-editor": true,
+      "role-viewer": true,
+      staff: false,
+      tablet: false,
+    });
   });
 
-  test("changing needs every permission in the old and the new definition", async () => {
-    const { d, manager } = await withManager();
-    await rejects(d.updateRole(manager, "planner", { permissions: ["menu.edit"] }), "forbidden"); // old has hours.edit
-    await rejects(d.updateRole(manager, "pastry", { permissions: ["menu.edit"] }), "forbidden"); // old has hot.press
-    await d.createRole(manager, { name: "menu", permissions: ["menu.edit"] });
-    await rejects(d.updateRole(manager, "menu", { permissions: ["hours.edit"] }), "forbidden"); // new has hours.edit
-    await d.updateRole(manager, "menu", { permissions: ["doorman.team", "menu.edit"] });
+  test("role edits apply to every holder, including people the editor couldn't change through the team", async () => {
+    const { d, admin, editor, tick } = await withEditorAndViewer();
+    await d.addPerson(admin, { phone: STAFF, name: "Pia", roles: ["planner"] });
+    await rejects(d.updateMember(editor, (await reload(d, STAFF, tick)).id, { roles: ["tablet"] }), "forbidden");
+    await d.updateRole(editor, "planner", { permissions: [] });
+    assert.deepEqual((await reload(d, STAFF, tick)).permissions, []);
   });
 
-  test("deleting needs every permission in the role; the list says what's editable", async () => {
-    const { d, manager } = await withManager();
-    await rejects(d.deleteRole(manager, "planner"), "forbidden");
-    const editable = Object.fromEntries((await d.listRoles(manager)).roles.map((r) => [r.name, r.editable]));
-    assert.deepEqual(editable, { manager: true, owner: false, pastry: false, planner: false, staff: false, tablet: false });
+  test("doorman.roles.view sees the roles and catalog but can't change them", async () => {
+    const { d, viewer } = await withEditorAndViewer();
+    const { roles, catalog } = await d.listRoles(viewer);
+    assert.ok(roles.length > 0 && roles.every((r) => !r.editable));
+    assert.ok(catalog["doorman.roles.edit"]);
+    await rejects(d.createRole(viewer, { name: "x", permissions: [] }), "forbidden");
+    await rejects(d.updateRole(viewer, "planner", { permissions: [] }), "forbidden");
+    await rejects(d.deleteRole(viewer, "planner"), "forbidden");
+  });
+
+  test("team grants still need every permission in the role", async () => {
+    const { d, admin, tick } = await managed();
+    await d.createRole(admin, { name: "planner", permissions: ["hours.edit"] });
+    await d.createRole(admin, { name: "menu", permissions: ["menu.edit"] });
+    await d.createRole(admin, { name: "lead", permissions: ["doorman.team", "menu.edit"] });
+    await d.addPerson(admin, { phone: OWNER, name: "Lee", roles: ["lead"] });
+    const lead = await reload(d, OWNER, tick);
+    await d.addPerson(lead, { phone: STAFF, name: "Sam", roles: ["menu"] });
+    await rejects(d.addPerson(lead, { phone: THIRD, name: "Tess", roles: ["planner"] }), "forbidden");
   });
 
   test("doorman.team alone can list roles (to offer them) but not change them", async () => {

@@ -191,7 +191,7 @@ const doorman = createDoorman({
   },
   roles: {
     // Code roles: listed with the rest, but changed only here, by a deploy.
-    owner: ["doorman.team", "doorman.roles", "menu.edit", "orders.view", "orders.refund"],
+    owner: ["doorman.team", "doorman.roles.view", "menu.edit", "orders.view", "orders.refund"],
     staff: ["menu.edit", "orders.view"],
   },
 });
@@ -200,16 +200,21 @@ const doorman = createDoorman({
 - **The roles in code stay authoritative.** They're listed as `source: "code"`, can't be changed or deleted at run time,
   and their names can't be reused. A deploy changes them. Roles people create at run time are `source: "table"` and live
   in the table. If a later deploy adds a code role with the same name as a table role, the code role wins.
-- A role may hold only catalog permissions, or `"*"`. `doorman.team` and `doorman.roles` are always in the catalog.
-  **Taking a permission out of the catalog revokes it** from every role.
-- **`doorman.roles`** lets someone list, create, change and delete roles: `GET /roles` (roles with their member counts,
-  plus the catalog), `POST /roles`, `PATCH /roles/:name`, `DELETE /roles/:name`. `doorman.team` alone may list them,
-  so a team screen can offer roles to grant.
-- **Grant only what you hold**, for run-time roles too: creating or deleting a role needs every permission in it, and
-  changing one needs every permission in both the old and the new definition. Each role in the list says whether you
-  may edit it. A role that anyone holds can't be deleted, and a new role can't take a name that anyone still holds
-  (for example from a role since removed from code): change their roles first, so nobody picks up permissions that
-  weren't granted to them. A change applies on each holder's next request.
+- A role may hold only catalog permissions, or `"*"`. `doorman.team`, `doorman.roles.view` and `doorman.roles.edit`
+  are always in the catalog. **Taking a permission out of the catalog revokes it** from every role.
+- **Two permissions govern roles:**
+  - **`doorman.roles.view`**: see the roles, their member counts and the catalog (`GET /roles`). `doorman.team` may
+    list them too, so a team screen can offer roles to grant.
+  - **`doorman.roles.edit`**: create, change and delete run-time roles (`POST /roles`, `PATCH /roles/:name`,
+    `DELETE /roles/:name`) with **any** catalog permission, whatever the editor holds. It's a delegation of trust,
+    like an admin's: an editor can widen a role they hold, or narrow a role held by someone senior to them. Give it
+    only to people you'd trust as an admin.
+- **Team grants stay bounded.** Granting a role to someone through the team API still needs every permission in the
+  role, and nobody can change people who outrank them. A grant is checked against the role as it is then; holders get
+  whatever the role holds later, which only role editors can change.
+- A change to a role applies on each holder's next request. A role that anyone holds can't be deleted, and a new role
+  can't take a name that anyone still holds (for example from a role since removed from code): change their roles
+  first, so nobody picks up permissions that weren't granted to them.
 - Edits are conditional: if someone else changed a role after you loaded it, yours is refused with `409` (reload and
   try again).
 - `admin` stays built in and can't be created, changed or granted.

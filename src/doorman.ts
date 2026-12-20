@@ -46,7 +46,7 @@ export interface ManagedRole {
   members: number;
   /** `code`: declared in the app's `roles`, changed only by a deploy. `table`: created at run time. */
   source: "code" | "table";
-  /** False for code roles, and when the viewer lacks `doorman.roles` or a permission in it. */
+  /** False for code roles, and when the viewer lacks `doorman.roles.edit`. */
   editable: boolean;
 }
 
@@ -79,8 +79,8 @@ export interface DoormanOptions {
   roles: RoleMap;
   /**
    * The permission catalog. Setting it turns on **managed roles**: roles live in the table and people with
-   * `doorman.roles` list, create, change and delete them. Roles may then hold only catalog permissions (or "*").
-   * `doorman.team` and `doorman.roles` are added if missing. Leave it out to keep fixed roles in code.
+   * `doorman.roles.edit` create, change and delete them. Roles may then hold only catalog permissions (or "*").
+   * `doorman.team`, `doorman.roles.view` and `doorman.roles.edit` are added if missing. Leave it out to keep fixed roles in code.
    */
   permissions?: PermissionCatalog;
   /** Phone numbers that are always admins, from configuration (not the table). Remove one to revoke it. */
@@ -125,14 +125,21 @@ export class DoormanError extends Error {
 
 /** The permission that lets someone see and manage the team and pair devices. */
 export const TEAM_PERMISSION = "doorman.team";
-/** The permission that lets someone list, create, change and delete roles (managed roles only). */
-export const ROLES_PERMISSION = "doorman.roles";
+/** The permission that lets someone see the roles and the permission catalog (managed roles only). */
+export const ROLES_VIEW_PERMISSION = "doorman.roles.view";
+/**
+ * The permission that lets someone create, change and delete run-time roles, whatever they hold themselves (managed
+ * roles only). It's a delegation of trust: a holder can put any permission in a role they hold, so give it only to
+ * people you'd trust as an admin.
+ */
+export const ROLES_EDIT_PERMISSION = "doorman.roles.edit";
 /** The built-in role of configured admins. */
 export const ADMIN_ROLE = "admin";
 
 const BUILT_IN_PERMISSIONS: PermissionCatalog = {
   [TEAM_PERMISSION]: "See the team, add, change and remove people, and pair devices",
-  [ROLES_PERMISSION]: "Create, change and delete roles",
+  [ROLES_VIEW_PERMISSION]: "See the roles and what each permission allows",
+  [ROLES_EDIT_PERMISSION]: "Create, change and delete roles, with any permission (trusted like an admin)",
 };
 const PERMISSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const ROLE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -391,6 +398,11 @@ export function createDoorman(opts: DoormanOptions) {
     return { id, maxAgeS: idleS };
   }
 
+  /**
+   * The roles `actor` may grant: those whose permissions they all hold, checked against each role as it is now. A
+   * holder later gets whatever the role holds then; only role editors (`doorman.roles.edit`), trusted like admins,
+   * can widen it.
+   */
   function grantable(actor: Principal, rs: unknown, rm: RoleMap): string[] {
     if (!Array.isArray(rs) || rs.length === 0 || rs.some((r) => typeof r !== "string")) {
       throw new DoormanError("invalid", "roles must be a non-empty list");
@@ -776,7 +788,7 @@ export function createDoorman(opts: DoormanOptions) {
   // ---------- managed roles (with a permissions catalog) ----------
 
   function requireRolesPermission(actor: Principal | null | undefined): asserts actor is Principal {
-    if (!can(actor, ROLES_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
+    if (!can(actor, ROLES_EDIT_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
   }
 
   function requireManaged() {
@@ -797,7 +809,7 @@ export function createDoorman(opts: DoormanOptions) {
     permissions,
     members,
     source: inCode(name) ? "code" : "table",
-    editable: !inCode(name) && can(actor, ROLES_PERMISSION) && holdsAll(actor.permissions, permissions),
+    editable: !inCode(name) && can(actor, ROLES_EDIT_PERMISSION),
   });
 
   /** A run-time role, for a change or delete. Code roles (and "admin") are refused. */
@@ -821,12 +833,12 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   /**
-   * The roles (not "admin") and the permission catalog. For anyone with `doorman.roles`, or `doorman.team` (whose
-   * screens offer roles to grant).
+   * The roles (not "admin") and the permission catalog. For anyone with `doorman.roles.view` or `.edit`, or
+   * `doorman.team` (whose screens offer roles to grant).
    */
   async function listRoles(actor: Principal | null | undefined): Promise<{ roles: ManagedRole[]; catalog: PermissionCatalog }> {
     requireManaged();
-    if (!actor || (!can(actor, ROLES_PERMISSION) && !can(actor, TEAM_PERMISSION))) {
+    if (!actor || ![ROLES_VIEW_PERMISSION, ROLES_EDIT_PERMISSION, TEAM_PERMISSION].some((p) => can(actor, p))) {
       throw new DoormanError("forbidden", "not allowed");
     }
     const rm = await currentRoles();
@@ -838,7 +850,7 @@ export function createDoorman(opts: DoormanOptions) {
     return { roles: list, catalog: { ...catalog } };
   }
 
-  /** Creates a role. You need `doorman.roles` and every permission you put in it. */
+  /** Creates a role. You need `doorman.roles.edit`. */
   async function createRole(actor: Principal | null | undefined, input: { name: string; permissions: string[] }) {
     requireManaged();
     requireRolesPermission(actor);
@@ -852,7 +864,6 @@ export function createDoorman(opts: DoormanOptions) {
       throw new DoormanError("conflict", `${held} member${held === 1 ? " still holds" : "s still hold"} a role by that name: change their roles first`);
     }
     const permissions = checkRolePermissions(input.permissions);
-    if (!holdsAll(actor.permissions, permissions)) throw new DoormanError("forbidden", "you can't grant every permission in it");
     const item = { pk: "ROLE", sk: name, permissions, rev: randomUUID(), createdAt: now(), createdBy: actor.id };
     if (!(await store.put(item, { ifAbsent: true }))) throw new DoormanError("conflict", "that role already exists");
     log("role.created", { by: actor.id, role: name, permissions });
@@ -860,18 +871,15 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   /**
-   * Replaces a role's permissions. You need `doorman.roles` and every permission in both the old and the new
-   * definition. Takes effect on each holder's next request.
+   * Replaces a run-time role's permissions. You need `doorman.roles.edit`. Takes effect on each holder's next
+   * request, whoever they are: role editors are trusted, so the rank rule for team changes doesn't apply here.
    */
   async function updateRole(actor: Principal | null | undefined, name: string, input: { permissions: string[] }) {
     requireManaged();
     requireRolesPermission(actor);
     const permissions = checkRolePermissions(input.permissions);
     const cur = await tableRole(name);
-    if (!holdsAll(actor.permissions, [...effective(cur.permissions), ...permissions])) {
-      throw new DoormanError("forbidden", "you can't change this role");
-    }
-    // Only if nobody changed it since we read it, so the check above was against what's being replaced.
+    // Only if nobody changed it since we read it, so neither of two editors silently overwrites the other.
     const ok = await store.update(
       "ROLE",
       cur.sk,
@@ -883,12 +891,11 @@ export function createDoorman(opts: DoormanOptions) {
     return roleView(actor, cur.sk, permissions, (await roleHolders()).get(cur.sk) ?? 0);
   }
 
-  /** Deletes a role nobody holds. You need `doorman.roles` and every permission in it. */
+  /** Deletes a run-time role nobody holds. You need `doorman.roles.edit`. */
   async function deleteRole(actor: Principal | null | undefined, name: string) {
     requireManaged();
     requireRolesPermission(actor);
     const cur = await tableRole(name);
-    if (!holdsAll(actor.permissions, effective(cur.permissions))) throw new DoormanError("forbidden", "you can't delete this role");
     const held = (await roleHolders()).get(cur.sk) ?? 0;
     if (held > 0) throw new DoormanError("conflict", `${held} member${held === 1 ? " holds" : "s hold"} this role`);
     if (!(await store.delete("ROLE", cur.sk, { equals: { field: "rev", value: String(cur.rev) } }))) {

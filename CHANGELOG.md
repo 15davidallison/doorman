@@ -7,11 +7,11 @@ nothing (`docs/schema.md`).
 
 - **Managed roles.** Pass a permission catalog (`permissions: { "menu.edit": "Change the menu", … }`) and people can
   create roles at run time, stored in the table. The `roles` in code stay authoritative: listed as `source: "code"`,
-  never changed or deleted at run time, changed by a deploy. The new permission `doorman.roles` lets someone list,
-  create, change and delete run-time roles (`listRoles`, `createRole`, `updateRole`, `deleteRole`; routes under
-  `/roles`; `client.roles`; React `useRoles`). A role may hold only catalog permissions or `"*"`. You can create,
-  change or delete only a role whose permissions you all hold (both old and new, for a change), and a role anyone holds
-  can't be deleted. Changes apply on each holder's next request. Taking a permission out of the catalog revokes it
+  never changed or deleted at run time, changed by a deploy. New permissions: `doorman.roles.view` (see roles and
+  the catalog) and `doorman.roles.edit` (create, change and delete run-time roles with any catalog permission; a
+  delegation of trust, like an admin's). `listRoles`, `createRole`, `updateRole`, `deleteRole`; routes under `/roles`;
+  `client.roles`; React `useRoles`. A role may hold only catalog permissions or `"*"`, and a role anyone holds can't be
+  deleted. Team grants still need every permission in the role granted. Changes apply on each holder's next request. Taking a permission out of the catalog revokes it
   everywhere. `admin` stays built in.
 - **Linked identities.** A person may sign in by phone, by an external identity such as `github:<numeric user id>`, or
   both, always as the same principal. `signInWith(provider, subject)` starts a session for an identity your app has
