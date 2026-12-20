@@ -9,12 +9,17 @@ export type PrincipalKind = "person" | "device" | "test";
 /** Role name → the permissions it grants. "*" grants every permission. */
 export type RoleMap = Record<string, readonly string[]>;
 
+/** Permission → what it lets someone do, in words a role screen can show. Setting one turns on managed roles. */
+export type PermissionCatalog = Record<string, string>;
+
 /** Whoever is making a request. `phone` is E.164 and stays on the server: `publicPrincipal` leaves it out. */
 export interface Principal {
   id: string;
   kind: PrincipalKind;
   name: string;
   phone?: string;
+  /** Linked external identities, `<provider>:<subject>` (e.g. `github:12345`). Absent when there are none. */
+  identities?: string[];
   roles: string[];
   permissions: string[];
 }
@@ -26,8 +31,22 @@ export interface TeamMember {
   name: string;
   /** Last four digits only. */
   phone?: string;
+  /** Linked external identities, `<provider>:<subject>`. */
+  identities: string[];
   roles: string[];
   /** False when the viewer can't change or remove this member (themselves, an admin, or someone with more rights). */
+  editable: boolean;
+}
+
+/** A role as a managed-roles screen shows it. */
+export interface ManagedRole {
+  name: string;
+  permissions: string[];
+  /** How many principals hold it. A role that anyone holds can't be deleted. */
+  members: number;
+  /** `code`: declared in the app's `roles`, changed only by a deploy. `table`: created at run time. */
+  source: "code" | "table";
+  /** False for code roles, and when the viewer lacks `doorman.roles.edit`. */
   editable: boolean;
 }
 
@@ -53,8 +72,17 @@ export interface DoormanOptions {
    * and stages nobody else can reach.
    */
   testSignIn?: boolean;
-  /** The app's roles. "admin" is built in (every permission) and can't be redefined or granted. */
+  /**
+   * The app's roles. "admin" is built in (every permission) and can't be redefined or granted. With `permissions`,
+   * these stay authoritative: they can't be changed or deleted at run time, and a deploy changes them.
+   */
   roles: RoleMap;
+  /**
+   * The permission catalog. Setting it turns on **managed roles**: roles live in the table and people with
+   * `doorman.roles.edit` create, change and delete them. Roles may then hold only catalog permissions (or "*").
+   * `doorman.team`, `doorman.roles.view` and `doorman.roles.edit` are added if missing. Leave it out to keep fixed roles in code.
+   */
+  permissions?: PermissionCatalog;
   /** Phone numbers that are always admins, from configuration (not the table). Remove one to revoke it. */
   admins?: string[];
   phone?: PhoneParser;
@@ -74,6 +102,10 @@ export interface DoormanOptions {
 export type SignInError = "invalid_phone" | "invalid_code" | "rate_limited" | "unavailable";
 export type StartResult = { ok: true } | { ok: false; error: SignInError };
 export type CheckResult = { ok: true; session: Session; principal: Principal } | { ok: false; error: SignInError };
+/** `unknown_identity`: no principal is linked to it. Tell the person no more than you would for a wrong code. */
+export type SignInWithResult =
+  | { ok: true; session: Session; principal: Principal }
+  | { ok: false; error: "unknown_identity" };
 export type PairingStatus =
   | { status: "pending" }
   | { status: "expired" }
@@ -93,8 +125,28 @@ export class DoormanError extends Error {
 
 /** The permission that lets someone see and manage the team and pair devices. */
 export const TEAM_PERMISSION = "doorman.team";
+/** The permission that lets someone see the roles and the permission catalog (managed roles only). */
+export const ROLES_VIEW_PERMISSION = "doorman.roles.view";
+/**
+ * The permission that lets someone create, change and delete run-time roles, whatever they hold themselves (managed
+ * roles only). It's a delegation of trust: a holder can put any permission in a role they hold, so give it only to
+ * people you'd trust as an admin.
+ */
+export const ROLES_EDIT_PERMISSION = "doorman.roles.edit";
 /** The built-in role of configured admins. */
 export const ADMIN_ROLE = "admin";
+
+const BUILT_IN_PERMISSIONS: PermissionCatalog = {
+  [TEAM_PERMISSION]: "See the team, add, change and remove people, and pair devices",
+  [ROLES_VIEW_PERMISSION]: "See the roles and what each permission allows",
+  [ROLES_EDIT_PERMISSION]: "Create, change and delete roles, with any permission (trusted like an admin)",
+};
+const PERMISSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const ROLE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+// <provider>:<subject>. The subject is printable ASCII without spaces, e.g. a GitHub numeric user ID.
+const IDENTITY_RE = /^[a-z][a-z0-9-]{0,19}:[\x21-\x7e]{1,100}$/;
+const MAX_IDENTITIES = 10;
+const own = (o: object, k: string) => Object.hasOwn(o, k);
 
 const TEST_KEY_PREFIX = "doorman_test_";
 const PAIR_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O, 1/I/L
@@ -113,6 +165,21 @@ function checkTimes(t: SessionTimes, kind: string): SessionTimes {
     throw new Error(`doorman: sessions.${kind}.maxDays must be a positive number, or left out for no limit`);
   }
   return t;
+}
+
+function checkCatalog(input: unknown): PermissionCatalog {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("doorman: permissions must be an object of permission → description");
+  }
+  const out: PermissionCatalog = { ...BUILT_IN_PERMISSIONS };
+  for (const [p, description] of Object.entries(input)) {
+    if (!PERMISSION_RE.test(p)) throw new Error(`doorman: permission "${p}" must be 1-64 of A-Z, a-z, 0-9, ".", "_", ":", "-"`);
+    if (typeof description !== "string" || description.length === 0 || description.length > 200) {
+      throw new Error(`doorman: permission "${p}" needs a description of 1-200 characters`);
+    }
+    out[p] = description;
+  }
+  return out;
 }
 
 const sha = (s: string) => createHash("sha256").update(s).digest("base64url");
@@ -164,7 +231,16 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   if (codes.kind === "fixed" && !testSignIn) throw new Error("doorman: the fixed-code provider needs testSignIn: true");
-  if (ADMIN_ROLE in opts.roles) throw new Error(`doorman: "${ADMIN_ROLE}" is built in and can't be redefined`);
+  if (own(opts.roles, ADMIN_ROLE)) throw new Error(`doorman: "${ADMIN_ROLE}" is built in and can't be redefined`);
+  const managed = opts.permissions !== undefined;
+  const catalog: PermissionCatalog = managed ? checkCatalog(opts.permissions) : {};
+  if (managed) {
+    for (const [r, perms] of Object.entries(opts.roles)) {
+      if (!ROLE_NAME_RE.test(r)) throw new Error(`doorman: role name "${r}" must be 1-40 of a-z, 0-9, ".", "_", "-"`);
+      const unknown = perms.find((p) => p !== "*" && !own(catalog, p));
+      if (unknown) throw new Error(`doorman: role "${r}" holds "${unknown}", which isn't in the permissions catalog`);
+    }
+  }
   const roles: RoleMap = { ...opts.roles, [ADMIN_ROLE]: ["*"] };
   const admins = new Set(
     (opts.admins ?? []).map((a) => {
@@ -176,15 +252,44 @@ export function createDoorman(opts: DoormanOptions) {
 
   // ---------- helpers ----------
 
-  const permissionsOf = (rs: string[]) => [...new Set(rs.flatMap((r) => roles[r] ?? []))].sort();
-  const holds = (perms: string[], perm: string) => perms.includes("*") || perms.includes(perm);
+  const permissionsOf = (rs: string[], rm: RoleMap) => [...new Set(rs.flatMap((r) => (own(rm, r) ? rm[r] : [])))].sort();
+  const holds = (perms: readonly string[], perm: string) => perms.includes("*") || perms.includes(perm);
+  const holdsAll = (perms: readonly string[], wanted: readonly string[]) => wanted.every((w) => holds(perms, w));
   const can = (p: Principal | null | undefined, perm: string) => !!p && holds(p.permissions, perm);
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
-  function toPrincipal(i: Item): Principal {
+  function toPrincipal(i: Item, rm: RoleMap): Principal {
     const phone = typeof i.phone === "string" ? i.phone : undefined;
-    const stored = (i.roles as string[] | undefined)?.filter((r) => r in roles && r !== ADMIN_ROLE) ?? [];
+    const identities = strings(i.identities);
+    const stored = strings(i.roles).filter((r) => own(rm, r) && r !== ADMIN_ROLE);
     const rs = phone && admins.has(phone) ? [ADMIN_ROLE, ...stored] : stored;
-    return { id: i.sk, kind: i.kind as PrincipalKind, name: String(i.name ?? ""), phone, roles: rs, permissions: permissionsOf(rs) };
+    return {
+      id: i.sk,
+      kind: i.kind as PrincipalKind,
+      name: String(i.name ?? ""),
+      phone,
+      ...(identities.length > 0 && { identities }),
+      roles: rs,
+      permissions: permissionsOf(rs, rm),
+    };
+  }
+
+  // ---------- managed roles: the table holds them ----------
+
+  /** A stored role's permissions, minus any the catalog no longer lists (removing one from code revokes it). */
+  const effective = (v: unknown) => [...new Set(strings(v).filter((p) => p === "*" || own(catalog, p)))].sort();
+
+  const inCode = (name: string) => own(roles, name); // the app's roles and "admin"
+
+  /**
+   * The roles in force: the code's, plus (managed) those created at run time, read fresh on every call. A table role
+   * with a code role's name is ignored: code wins.
+   */
+  async function currentRoles(): Promise<RoleMap> {
+    if (!managed) return roles;
+    const rm: Record<string, readonly string[]> = {};
+    for (const i of await store.query("ROLE")) if (!inCode(i.sk)) rm[i.sk] = effective(i.permissions);
+    return { ...rm, ...roles };
   }
 
   /**
@@ -217,7 +322,7 @@ export function createDoorman(opts: DoormanOptions) {
     return adminsSynced;
   };
 
-  async function loadPrincipal(id: string) {
+  async function loadPrincipal(id: string, rm?: RoleMap) {
     await syncAdmins();
     const i = await store.get("PRINCIPAL", id);
     if (!i) return undefined;
@@ -227,7 +332,7 @@ export function createDoorman(opts: DoormanOptions) {
       await store.update("PRINCIPAL", id, { signedOutAt: now() });
       return undefined;
     }
-    return { item: i, principal: toPrincipal(i) };
+    return { item: i, principal: toPrincipal(i, rm ?? (await currentRoles())) };
   }
 
   /** Fixed-window limit: true while `key` has been used fewer than `max` times in this window. */
@@ -241,28 +346,35 @@ export function createDoorman(opts: DoormanOptions) {
     return true;
   }
 
-  /** The member a number belongs to, if any. A link to a principal that's gone counts as no member. */
-  async function lookupPhone(phone: string): Promise<Principal | undefined> {
-    const link = await store.get("PHONE", phone);
+  /**
+   * The member a phone number (`PHONE`) or identity (`IDENTITY`) belongs to, if any. A link to a principal that's
+   * gone counts as no member.
+   */
+  async function lookup(pk: "PHONE" | "IDENTITY", key: string): Promise<Principal | undefined> {
+    const link = await store.get(pk, key);
     return link ? (await loadPrincipal(String(link.principalId)))?.principal : undefined;
   }
+  const lookupPhone = (phone: string) => lookup("PHONE", phone);
 
   const knownPhone = async (phone: string) => admins.has(phone) || (await lookupPhone(phone)) !== undefined;
 
   /**
-   * Links `phone` to principal `id`, which must already be saved (so a failure between the two writes leaves an
-   * unlinked principal, never a link to nothing). Replaces a link left pointing at a principal that's gone
-   * (or a configured admin who has since been removed from `admins`).
+   * Links a phone number or identity to principal `id`, which must already be saved (so a failure between the two
+   * writes leaves an unlinked principal, never a link to nothing). Replaces a link left pointing at a principal
+   * that's gone (or a configured admin who has since been removed from `admins`).
    */
-  async function linkPhone(phone: string, id: string): Promise<boolean> {
-    if (await store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true })) return true;
-    const link = await store.get("PHONE", phone);
-    if (!link) return false;
-    const holder = await store.get("PRINCIPAL", String(link.principalId));
+  async function link(pk: "PHONE" | "IDENTITY", key: string, id: string): Promise<boolean> {
+    if (await store.put({ pk, sk: key, principalId: id }, { ifAbsent: true })) return true;
+    const existing = await store.get(pk, key);
+    if (!existing) return false;
+    const holder = await store.get("PRINCIPAL", String(existing.principalId));
     if (holder && !revokedAdmin(holder)) return false;
-    await store.delete("PHONE", phone, { equals: { field: "principalId", value: String(link.principalId) } });
-    return store.put({ pk: "PHONE", sk: phone, principalId: id }, { ifAbsent: true });
+    await store.delete(pk, key, { equals: { field: "principalId", value: String(existing.principalId) } });
+    return store.put({ pk, sk: key, principalId: id }, { ifAbsent: true });
   }
+  const linkPhone = (phone: string, id: string) => link("PHONE", phone, id);
+  const unlink = (pk: "PHONE" | "IDENTITY", key: string, id: string) =>
+    store.delete(pk, key, { equals: { field: "principalId", value: id } });
 
   async function principalForPhone(phone: string): Promise<Principal | undefined> {
     const found = await lookupPhone(phone);
@@ -286,13 +398,18 @@ export function createDoorman(opts: DoormanOptions) {
     return { id, maxAgeS: idleS };
   }
 
-  function grantable(actor: Principal, rs: unknown): string[] {
+  /**
+   * The roles `actor` may grant: those whose permissions they all hold, checked against each role as it is now. A
+   * holder later gets whatever the role holds then; only role editors (`doorman.roles.edit`), trusted like admins,
+   * can widen it.
+   */
+  function grantable(actor: Principal, rs: unknown, rm: RoleMap): string[] {
     if (!Array.isArray(rs) || rs.length === 0 || rs.some((r) => typeof r !== "string")) {
       throw new DoormanError("invalid", "roles must be a non-empty list");
     }
     for (const r of rs as string[]) {
-      if (!(r in roles) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
-      if (!roles[r].every((perm) => holds(actor.permissions, perm))) {
+      if (!own(rm, r) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
+      if (!holdsAll(actor.permissions, rm[r])) {
         throw new DoormanError("forbidden", `you can't grant ${r}`);
       }
     }
@@ -309,8 +426,8 @@ export function createDoorman(opts: DoormanOptions) {
     if (!can(actor, TEAM_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
   }
 
-  async function editableTarget(actor: Principal, id: string) {
-    const t = await loadPrincipal(id);
+  async function editableTarget(actor: Principal, id: string, rm?: RoleMap) {
+    const t = await loadPrincipal(id, rm);
     if (!t) throw new DoormanError("not_found", "no such member");
     if (!outranks(actor, t.principal)) throw new DoormanError("forbidden", "you can't change this member");
     return t;
@@ -321,9 +438,15 @@ export function createDoorman(opts: DoormanOptions) {
     kind: p.kind,
     name: p.name,
     ...(p.phone && { phone: maskPhone(p.phone) }),
+    identities: p.identities ?? [],
     roles: p.roles,
     editable: outranks(actor, p),
   });
+
+  const parseIdentity = (v: unknown) => (typeof v === "string" && IDENTITY_RE.test(v) ? v : undefined);
+  const identityOf = (provider: unknown, subject: unknown) =>
+    typeof provider === "string" && typeof subject === "string" ? parseIdentity(`${provider}:${subject}`) : undefined;
+  const providerOf = (identity: string) => identity.slice(0, identity.indexOf(":"));
 
   // ---------- sign-in by phone code ----------
 
@@ -392,6 +515,96 @@ export function createDoorman(opts: DoormanOptions) {
     return { ok: true, session: await createSession(principal), principal };
   }
 
+  // ---------- sign-in by a linked identity ----------
+
+  /**
+   * Starts a session for the principal linked to `<provider>:<subject>`, an identity **your app has already
+   * verified** (e.g. the numeric user ID from a GitHub OAuth callback; never a renameable login). doorman checks
+   * nothing about the identity itself. Unknown identities create nothing.
+   */
+  async function signInWith(provider: string, subject: string): Promise<SignInWithResult> {
+    const identity = identityOf(provider, subject);
+    const principal = identity ? await lookup("IDENTITY", identity) : undefined;
+    if (!identity || !principal) {
+      log("signin.unknown_identity", { provider: String(provider).slice(0, 20) });
+      return { ok: false, error: "unknown_identity" };
+    }
+    const session = await createSession(principal);
+    // An unlink between the lookup and the session write would miss this session (it signs out sessions created
+    // before it), so make sure the identity still belongs to them now that the session exists.
+    if ((await store.get("IDENTITY", identity))?.principalId !== principal.id) {
+      await signOut(session.id);
+      log("signin.unknown_identity", { provider: providerOf(identity) });
+      return { ok: false, error: "unknown_identity" };
+    }
+    log("signin.ok", { principal: principal.id, via: providerOf(identity) });
+    return { ok: true, session, principal };
+  }
+
+  /**
+   * Links an identity to the signed-in person themselves. Call it only after your app has verified the identity
+   * in this request (e.g. a GitHub OAuth callback while they're signed in); it's how an admin, whom the team API
+   * can't change, adds a second way in. Refused if the identity belongs to someone else.
+   */
+  async function linkIdentity(principal: Principal | null | undefined, provider: string, subject: string) {
+    if (!principal) throw new DoormanError("forbidden", "not allowed");
+    const identity = identityOf(provider, subject);
+    if (!identity) throw new DoormanError("invalid", "not a valid identity");
+    const t = await loadPrincipal(principal.id);
+    if (!t) throw new DoormanError("not_found", "no such member");
+    if (t.principal.kind !== "person") throw new DoormanError("invalid", "only people can have linked identities");
+    const id = t.principal.id;
+    // The link first, then the list: the list never names an identity that doesn't sign this person in, so the
+    // "only way in" check in removeIdentity can trust it.
+    const mine = (await store.get("IDENTITY", identity))?.principalId === id;
+    if (!mine) {
+      if (strings(t.item.identities).length >= MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
+      if (!(await link("IDENTITY", identity, id))) throw new DoormanError("conflict", "that identity is already on the team");
+    }
+    const added = await changeIdentities(id, (ids) => {
+      if (ids.includes(identity)) return undefined;
+      if (ids.length >= MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
+      return [...ids, identity];
+    }).catch(async (e) => {
+      if (!mine) await unlink("IDENTITY", identity, id);
+      throw e;
+    });
+    await keepListed(id, identity); // a remove running alongside may have deleted the link after we checked it
+    if (added) log("team.identity_linked", { by: id, principal: id, provider: providerOf(identity) });
+  }
+
+  /**
+   * Restores the rule that the list names only identities that sign the person in, after a link and a remove of the
+   * same identity overlap. Each side calls it after its last write (the link after writing the list, the remove
+   * after deleting the `IDENTITY` item), so at least one of them sees the other's write. If the identity is listed
+   * but its item is gone, the item is written again, which reads as "removed, then linked". If someone else took it
+   * meanwhile, it comes off the list instead.
+   */
+  async function keepListed(id: string, identity: string) {
+    const item = await store.get("PRINCIPAL", id);
+    if (!item || !strings(item.identities).includes(identity)) return;
+    if ((await store.get("IDENTITY", identity))?.principalId === id) return;
+    if (await link("IDENTITY", identity, id)) return;
+    await changeIdentities(id, (ids) => (ids.includes(identity) ? ids.filter((i) => i !== identity) : undefined));
+  }
+
+  /**
+   * Rewrites a principal's identity list with `change` (undefined: nothing to change), conditional on the list's
+   * revision, re-reading and retrying when another write got there first. Returns whether it wrote.
+   */
+  async function changeIdentities(id: string, change: (ids: string[], item: Item) => string[] | undefined) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const item = await store.get("PRINCIPAL", id);
+      if (!item) throw new DoormanError("not_found", "no such member");
+      const next = change(strings(item.identities), item);
+      if (!next) return false;
+      const rev = item.identitiesRev;
+      const cond = typeof rev === "string" ? { equals: { field: "identitiesRev", value: rev } } : { lacks: "identitiesRev" };
+      if (await store.update("PRINCIPAL", id, { identities: next.sort(), identitiesRev: randomUUID() }, cond)) return true;
+    }
+    throw new DoormanError("conflict", "the member changed meanwhile: try again");
+  }
+
   // ---------- sessions ----------
 
   /**
@@ -430,8 +643,9 @@ export function createDoorman(opts: DoormanOptions) {
     if (!testSignIn) throw new DoormanError("forbidden", "test principals need testSignIn: true");
     const name = cleanName(input.name);
     if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const rm = await currentRoles();
     for (const r of input.roles) {
-      if (!(r in roles) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
+      if (!own(rm, r) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
     }
     const id = randomUUID();
     const key = TEST_KEY_PREFIX + token();
@@ -453,44 +667,114 @@ export function createDoorman(opts: DoormanOptions) {
 
   async function listTeam(actor: Principal | null | undefined): Promise<TeamMember[]> {
     requireTeam(actor);
+    const rm = await currentRoles();
     const items = await store.query("PRINCIPAL");
     return items
       .filter((i) => !revokedAdmin(i))
-      .map((i) => member(actor, toPrincipal(i)))
+      .map((i) => member(actor, toPrincipal(i, rm)))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  async function addPerson(actor: Principal | null | undefined, input: { phone: string; name: string; roles: string[] }) {
+  /** Adds a person who signs in by phone, by linked identities (e.g. `github:12345`), or both. */
+  async function addPerson(
+    actor: Principal | null | undefined,
+    input: { phone?: string; identities?: string[]; name: string; roles: string[] },
+  ) {
     requireTeam(actor);
-    const phone = parsePhone(input.phone);
-    if (!phone) throw new DoormanError("invalid", "not a valid phone number");
+    const phone = input.phone === undefined || input.phone === "" ? undefined : parsePhone(input.phone);
+    if (input.phone && !phone) throw new DoormanError("invalid", "not a valid phone number");
+    const identities = [...new Set(input.identities ?? [])];
+    if (identities.some((i) => !parseIdentity(i))) throw new DoormanError("invalid", "not a valid identity");
+    if (identities.length > MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
+    if (!phone && identities.length === 0) throw new DoormanError("invalid", "a phone number or an identity is needed");
     const name = cleanName(input.name);
     if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
-    const rs = grantable(actor, input.roles);
-    if (admins.has(phone)) throw new DoormanError("conflict", "that number is already on the team");
+    const rm = await currentRoles();
+    const rs = grantable(actor, input.roles, rm);
+    if (phone && admins.has(phone)) throw new DoormanError("conflict", "that number is already on the team");
     const id = randomUUID();
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name, phone, roles: rs, createdAt: now(), createdBy: actor.id });
-    if (!(await linkPhone(phone, id))) {
-      await store.delete("PRINCIPAL", id);
-      throw new DoormanError("conflict", "that number is already on the team");
+    await store.put({
+      pk: "PRINCIPAL",
+      sk: id,
+      kind: "person",
+      name,
+      ...(phone && { phone }),
+      ...(identities.length > 0 && { identities: identities.sort() }),
+      roles: rs,
+      createdAt: now(),
+      createdBy: actor.id,
+    });
+    // Principal first, then its links; undo them all if any is taken.
+    const links: ["PHONE" | "IDENTITY", string][] = [
+      ...(phone ? [["PHONE", phone] as ["PHONE", string]] : []),
+      ...identities.map((i) => ["IDENTITY", i] as ["IDENTITY", string]),
+    ];
+    const made: typeof links = [];
+    for (const [pk, key] of links) {
+      if (!(await link(pk, key, id))) {
+        for (const [mpk, mkey] of made) await unlink(mpk, mkey, id);
+        await store.delete("PRINCIPAL", id);
+        throw new DoormanError("conflict", pk === "PHONE" ? "that number is already on the team" : "that identity is already on the team");
+      }
+      made.push([pk, key]);
     }
-    log("team.added", { by: actor.id, principal: id, roles: rs });
-    return member(actor, (await loadPrincipal(id))?.principal as Principal);
+    log("team.added", { by: actor.id, principal: id, roles: rs, providers: identities.map(providerOf) });
+    return member(actor, (await loadPrincipal(id, rm))?.principal as Principal);
   }
 
   async function updateMember(actor: Principal | null | undefined, id: string, input: { name?: string; roles?: string[] }) {
     requireTeam(actor);
-    await editableTarget(actor, id);
+    const rm = await currentRoles();
+    const { item: before } = await editableTarget(actor, id, rm);
     const fields: Record<string, unknown> = {};
     if (input.name !== undefined) {
       const name = cleanName(input.name);
       if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
       fields.name = name;
     }
-    if (input.roles !== undefined) fields.roles = grantable(actor, input.roles);
+    if (input.roles !== undefined) fields.roles = grantable(actor, input.roles, rm);
     if (Object.keys(fields).length === 0) throw new DoormanError("invalid", "nothing to change: send name or roles");
     if (!(await store.update("PRINCIPAL", id, fields))) throw new DoormanError("not_found", "no such member");
-    log("team.changed", { by: actor.id, principal: id, ...(fields.roles !== undefined && { roles: fields.roles }) });
+    log("team.changed", {
+      by: actor.id,
+      principal: id,
+      ...(fields.roles !== undefined && { from: strings(before.roles), roles: fields.roles }),
+    });
+    return member(actor, (await loadPrincipal(id))?.principal as Principal);
+  }
+
+  /**
+   * Unlinks an identity: from yourself, or from a member you can change. Refused when it's their only way to sign
+   * in (no phone and no other identity): remove the member instead. Signs them out everywhere, as sessions don't
+   * record which identity started them.
+   */
+  async function removeIdentity(actor: Principal | null | undefined, id: string, identity: string) {
+    if (!actor) throw new DoormanError("forbidden", "not allowed");
+    let t: Awaited<ReturnType<typeof loadPrincipal>>;
+    if (actor.id === id) t = await loadPrincipal(id);
+    else {
+      requireTeam(actor);
+      t = await editableTarget(actor, id);
+    }
+    if (!t) throw new DoormanError("not_found", "no such member");
+    const linked = (await store.get("IDENTITY", String(identity)))?.principalId === id;
+    // The list first, conditionally, with the "only way in" check inside the same write: of two removes at once,
+    // the second re-reads and sees the first. Then the link. A link left behind by a failure in between (or by an
+    // add that didn't finish) isn't listed but still counts here, so a retry removes it.
+    await changeIdentities(id, (ids, item) => {
+      if (!ids.includes(identity)) {
+        if (linked) return undefined;
+        throw new DoormanError("not_found", "no such identity");
+      }
+      if (typeof item.phone !== "string" && ids.length === 1) throw new DoormanError("conflict", "that's their only way to sign in");
+      return ids.filter((i) => i !== identity);
+    });
+    await unlink("IDENTITY", identity, id);
+    await keepListed(id, identity); // a link running alongside may have put it back on the list
+    // Sessions don't record how they began, so end all of theirs: one the identity started (perhaps by someone who
+    // took over that account) mustn't outlive the link.
+    await store.update("PRINCIPAL", id, { signedOutAt: now() });
+    log("team.identity_unlinked", { by: actor.id, principal: id, provider: providerOf(identity) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 
@@ -498,8 +782,9 @@ export function createDoorman(opts: DoormanOptions) {
   async function removeMember(actor: Principal | null | undefined, id: string) {
     requireTeam(actor);
     const { item, principal } = await editableTarget(actor, id);
-    // Link first: if a later write fails, what's left is a principal that can't sign in and can be removed again.
-    if (principal.phone) await store.delete("PHONE", principal.phone, { equals: { field: "principalId", value: id } });
+    // Links first: if a later write fails, what's left is a principal that can't sign in and can be removed again.
+    if (principal.phone) await unlink("PHONE", principal.phone, id);
+    for (const identity of strings(item.identities)) await unlink("IDENTITY", identity, id);
     if (typeof item.keyHash === "string") await store.delete("KEY", item.keyHash);
     await store.delete("PRINCIPAL", id);
     log("team.removed", { by: actor.id, principal: id });
@@ -514,6 +799,125 @@ export function createDoorman(opts: DoormanOptions) {
     }
     if (!(await store.update("PRINCIPAL", id, { signedOutAt: now() }))) throw new DoormanError("not_found", "no such member");
     log("team.signed_out", { by: actor.id, principal: id });
+  }
+
+  // ---------- managed roles (with a permissions catalog) ----------
+
+  function requireRolesPermission(actor: Principal | null | undefined): asserts actor is Principal {
+    if (!can(actor, ROLES_EDIT_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
+  }
+
+  function requireManaged() {
+    if (!managed) throw new DoormanError("not_found", "this app's roles are fixed in code");
+  }
+
+  function checkRolePermissions(input: unknown): string[] {
+    if (!Array.isArray(input) || input.some((p) => typeof p !== "string")) {
+      throw new DoormanError("invalid", "permissions must be a list");
+    }
+    const unknown = (input as string[]).find((p) => p !== "*" && !own(catalog, p));
+    if (unknown !== undefined) throw new DoormanError("invalid", `unknown permission: ${unknown}`);
+    return [...new Set(input as string[])].sort();
+  }
+
+  const roleView = (actor: Principal, name: string, permissions: string[], members: number): ManagedRole => ({
+    name,
+    permissions,
+    members,
+    source: inCode(name) ? "code" : "table",
+    editable: !inCode(name) && can(actor, ROLES_EDIT_PERMISSION),
+  });
+
+  /** A run-time role, for a change or delete. Code roles (and "admin") are refused. */
+  async function tableRole(name: string) {
+    if (typeof name === "string" && inCode(name)) {
+      throw new DoormanError("forbidden", "this role is defined in the app's code: change it there");
+    }
+    const cur = await store.get("ROLE", String(name));
+    if (!cur) throw new DoormanError("not_found", "no such role");
+    return cur;
+  }
+
+  /** Principals holding each role (configured admins' built-in role aside). */
+  async function roleHolders(): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    for (const i of await store.query("PRINCIPAL")) {
+      if (revokedAdmin(i)) continue;
+      for (const r of new Set(strings(i.roles))) counts.set(r, (counts.get(r) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  /**
+   * The roles (not "admin") and the permission catalog. For anyone with `doorman.roles.view` or `.edit`, or
+   * `doorman.team` (whose screens offer roles to grant).
+   */
+  async function listRoles(actor: Principal | null | undefined): Promise<{ roles: ManagedRole[]; catalog: PermissionCatalog }> {
+    requireManaged();
+    if (!actor || ![ROLES_VIEW_PERMISSION, ROLES_EDIT_PERMISSION, TEAM_PERMISSION].some((p) => can(actor, p))) {
+      throw new DoormanError("forbidden", "not allowed");
+    }
+    const rm = await currentRoles();
+    const counts = await roleHolders();
+    const list = Object.keys(rm)
+      .filter((r) => r !== ADMIN_ROLE)
+      .sort()
+      .map((r) => roleView(actor, r, [...rm[r]], counts.get(r) ?? 0));
+    return { roles: list, catalog: { ...catalog } };
+  }
+
+  /** Creates a role. You need `doorman.roles.edit`. */
+  async function createRole(actor: Principal | null | undefined, input: { name: string; permissions: string[] }) {
+    requireManaged();
+    requireRolesPermission(actor);
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!ROLE_NAME_RE.test(name)) throw new DoormanError("invalid", 'role names are 1-40 of a-z, 0-9, ".", "_", "-"');
+    if (inCode(name)) throw new DoormanError("conflict", "that role already exists");
+    // A name some members still hold (a role since removed from code, or a grant that raced a delete) would give
+    // them the new role's permissions without anyone granting it.
+    const held = (await roleHolders()).get(name) ?? 0;
+    if (held > 0) {
+      throw new DoormanError("conflict", `${held} member${held === 1 ? " still holds" : "s still hold"} a role by that name: change their roles first`);
+    }
+    const permissions = checkRolePermissions(input.permissions);
+    const item = { pk: "ROLE", sk: name, permissions, rev: randomUUID(), createdAt: now(), createdBy: actor.id };
+    if (!(await store.put(item, { ifAbsent: true }))) throw new DoormanError("conflict", "that role already exists");
+    log("role.created", { by: actor.id, role: name, permissions });
+    return roleView(actor, name, permissions, 0);
+  }
+
+  /**
+   * Replaces a run-time role's permissions. You need `doorman.roles.edit`. Takes effect on each holder's next
+   * request, whoever they are: role editors are trusted, so the rank rule for team changes doesn't apply here.
+   */
+  async function updateRole(actor: Principal | null | undefined, name: string, input: { permissions: string[] }) {
+    requireManaged();
+    requireRolesPermission(actor);
+    const permissions = checkRolePermissions(input.permissions);
+    const cur = await tableRole(name);
+    // Only if nobody changed it since we read it, so neither of two editors silently overwrites the other.
+    const ok = await store.update(
+      "ROLE",
+      cur.sk,
+      { permissions, rev: randomUUID(), updatedAt: now(), updatedBy: actor.id },
+      { equals: { field: "rev", value: String(cur.rev) } },
+    );
+    if (!ok) throw new DoormanError("conflict", "the role changed meanwhile: reload and try again");
+    log("role.changed", { by: actor.id, role: cur.sk, from: effective(cur.permissions), permissions });
+    return roleView(actor, cur.sk, permissions, (await roleHolders()).get(cur.sk) ?? 0);
+  }
+
+  /** Deletes a run-time role nobody holds. You need `doorman.roles.edit`. */
+  async function deleteRole(actor: Principal | null | undefined, name: string) {
+    requireManaged();
+    requireRolesPermission(actor);
+    const cur = await tableRole(name);
+    const held = (await roleHolders()).get(cur.sk) ?? 0;
+    if (held > 0) throw new DoormanError("conflict", `${held} member${held === 1 ? " holds" : "s hold"} this role`);
+    if (!(await store.delete("ROLE", cur.sk, { equals: { field: "rev", value: String(cur.rev) } }))) {
+      throw new DoormanError("conflict", "the role changed meanwhile: reload and try again");
+    }
+    log("role.deleted", { by: actor.id, role: cur.sk, permissions: effective(cur.permissions) });
   }
 
   // ---------- device pairing ----------
@@ -538,7 +942,7 @@ export function createDoorman(opts: DoormanOptions) {
     requireTeam(actor);
     const name = cleanName(input.name);
     if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
-    const rs = grantable(actor, input.roles);
+    const rs = grantable(actor, input.roles, await currentRoles());
     const key = pairKey(String(code));
     const pending = await store.get("PAIR", key);
     if (!pending || pending.principalId) throw new DoormanError("not_found", "that code has expired");
@@ -582,8 +986,19 @@ export function createDoorman(opts: DoormanOptions) {
     startPairing,
     approvePairing,
     pairingStatus,
-    /** The roles an app declared, plus "admin". */
+    signInWith,
+    linkIdentity,
+    removeIdentity,
+    listRoles,
+    createRole,
+    updateRole,
+    deleteRole,
+    /** The roles an app declared in code, plus "admin". With managed roles, `listRoles` adds the run-time ones. */
     roles: Object.freeze({ ...roles }),
+    /** True when a permissions catalog turned on managed roles. */
+    managedRoles: managed,
+    /** The permission catalog (empty without managed roles). */
+    catalog: Object.freeze({ ...catalog }),
     testSignIn,
   };
 }

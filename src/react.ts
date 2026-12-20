@@ -2,9 +2,25 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { type DoormanClient, DoormanRequestError, type SignedIn } from "./client.ts";
-import type { TeamMember } from "./doorman.ts";
+import type { ManagedRole, PermissionCatalog, TeamMember } from "./doorman.ts";
 
 const errorOf = (e: unknown) => (e instanceof DoormanRequestError ? e.error : "network");
+
+/** Wraps a changing call: records its error, or reloads the list after it. Resolves to whether it worked. */
+const changer =
+  (setError: (e: string | null) => void, refresh: () => Promise<void>) =>
+  <A extends unknown[]>(fn: (...a: A) => Promise<unknown>) =>
+  async (...a: A) => {
+    try {
+      await fn(...a);
+      setError(null);
+    } catch (e) {
+      setError(errorOf(e));
+      return false;
+    }
+    await refresh();
+    return true;
+  };
 
 /** The signed-in principal. `principal` is undefined while loading and null when signed out. */
 export function useDoorman(client: DoormanClient) {
@@ -83,19 +99,7 @@ export function useTeam(client: DoormanClient) {
     void refresh();
   }, [refresh]);
 
-  const act =
-    <A extends unknown[]>(fn: (...a: A) => Promise<unknown>) =>
-    async (...a: A) => {
-      try {
-        await fn(...a);
-        setError(null);
-      } catch (e) {
-        setError(errorOf(e));
-        return false;
-      }
-      await refresh();
-      return true;
-    };
+  const act = changer(setError, refresh);
 
   return {
     team,
@@ -105,6 +109,42 @@ export function useTeam(client: DoormanClient) {
     update: act(client.team.update),
     remove: act(client.team.remove),
     signOutEverywhere: act(client.team.signOutEverywhere),
+    removeIdentity: act(client.team.removeIdentity),
     approvePairing: act(client.pair.approve),
+  };
+}
+
+/**
+ * Managed roles and the permission catalog (apps with a permissions catalog), and the calls that change them. Each
+ * change reloads the list. `roles` is undefined until loaded; each role says whether the viewer may edit it.
+ */
+export function useRoles(client: DoormanClient) {
+  const [roles, setRoles] = useState<ManagedRole[] | undefined>(undefined);
+  const [catalog, setCatalog] = useState<PermissionCatalog | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  const refresh = useCallback(async () => {
+    try {
+      const r = await client.roles.list();
+      setRoles(r.roles);
+      setCatalog(r.catalog);
+      setError(null);
+    } catch (e) {
+      setError(errorOf(e));
+    }
+  }, [client]);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const act = changer(setError, refresh);
+
+  return {
+    roles,
+    catalog,
+    error,
+    refresh,
+    create: act(client.roles.create),
+    update: act(client.roles.update),
+    remove: act(client.roles.remove),
   };
 }

@@ -6,14 +6,21 @@ import { ADMIN, OWNER, STAFF, setup } from "./helpers.ts";
 
 const ORIGIN = "https://app.example.com";
 
-function app() {
-  const t = setup();
+function app(over: Parameters<typeof setup>[0] = {}) {
+  const t = setup(over);
   const auth = doormanHono(t.d, { origin: ORIGIN, devOrigins: ["http://localhost:5173"], ip: cloudFrontViewerIp({ reachableOnlyThroughCloudFront: true }) });
   const a = new Hono<DoormanEnv>();
   a.route("/api/auth", auth.routes);
   a.use("/api/*", auth.authenticate);
   a.post("/api/hot", auth.sameOrigin, auth.requirePermission("hot.press"), (c) => c.json({ ok: true }));
   a.get("/api/menu", (c) => c.json({ who: c.get("principal")?.name ?? null }));
+  // Stands in for an OAuth callback that has already verified the GitHub user's numeric ID.
+  a.get("/api/github/callback", async (c) => {
+    const r = await t.d.signInWith("github", c.req.query("id") ?? "");
+    if (!r.ok) return c.json({ error: "signed_out" }, 401);
+    auth.startSession(c, r.session);
+    return c.json({ ok: true });
+  });
 
   let cookies: Record<string, string> = {};
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
@@ -36,7 +43,7 @@ function app() {
       if (v === "" || /Max-Age=0/i.test(sc)) delete cookies[k];
       else cookies[k] = v;
     }
-    return { status: r.status, body: (await r.json()) as Record<string, unknown>, setCookie: r.headers.getSetCookie() };
+    return { status: r.status, body: (await r.json().catch(() => ({}))) as Record<string, unknown>, setCookie: r.headers.getSetCookie() };
   }
   const signIn = async (phone: string) => {
     t.tick(31_000);
@@ -135,6 +142,70 @@ describe("hono routes", () => {
   test("an ip function is required", () => {
     const t = setup();
     assert.throws(() => doormanHono(t.d, { origin: ORIGIN } as never), /ip function/);
+  });
+});
+
+describe("hono routes: identities and managed roles", () => {
+  const CATALOG = { "menu.edit": "Change the menu", "hours.edit": "Change opening hours", "hot.press": "Turn on the hot light" };
+
+  test("a member added with a GitHub identity signs in through the app's callback", async () => {
+    const a = app();
+    await a.signIn(ADMIN);
+    const add = await a.call("POST", "/api/auth/team", { identities: ["github:1001"], name: "Gita", roles: ["staff"] });
+    assert.equal(add.status, 201);
+    assert.deepEqual((add.body.member as { identities: string[] }).identities, ["github:1001"]);
+    a.reset();
+    assert.equal((await a.call("GET", "/api/github/callback?id=999")).status, 401);
+    assert.equal((await a.call("GET", "/api/github/callback?id=1001")).status, 200);
+    assert.equal((await a.call("GET", "/api/menu")).body.who, "Gita");
+  });
+
+  test("identities are unlinked through the team routes; there's no route to link one to someone else", async () => {
+    const a = app();
+    await a.signIn(ADMIN);
+    const m = (await a.call("POST", "/api/auth/team", { phone: STAFF, identities: ["github:42"], name: "Sam", roles: ["staff"] })).body
+      .member as { id: string };
+    assert.equal((await a.call("POST", `/api/auth/team/${m.id}/identities`, { identity: "github:43" })).status, 404);
+    const unlinked = await a.call("DELETE", `/api/auth/team/${m.id}/identities/${encodeURIComponent("github:42")}`);
+    assert.equal(unlinked.status, 200);
+    assert.deepEqual((unlinked.body.member as { identities: string[] }).identities, []);
+  });
+
+  test("role routes exist only with a permissions catalog", async () => {
+    const fixed = app();
+    await fixed.signIn(ADMIN);
+    assert.equal((await fixed.call("GET", "/api/auth/roles")).status, 404);
+
+    const a = app({ permissions: CATALOG });
+    await a.signIn(ADMIN);
+    const list = await a.call("GET", "/api/auth/roles");
+    assert.equal(list.status, 200);
+    assert.deepEqual(
+      (list.body.roles as { name: string }[]).map((r) => r.name),
+      ["owner", "staff", "tablet"],
+    );
+    assert.equal((list.body.catalog as Record<string, string>)["menu.edit"], "Change the menu");
+
+    const created = await a.call("POST", "/api/auth/roles", { name: "read-only", permissions: ["menu.edit"] });
+    assert.equal(created.status, 201);
+    assert.equal((await a.call("POST", "/api/auth/roles", { name: "read-only", permissions: [] })).status, 409);
+    const changed = await a.call("PATCH", "/api/auth/roles/read-only", { permissions: ["hot.press", "menu.edit"] });
+    assert.deepEqual((changed.body.role as { permissions: string[] }).permissions, ["hot.press", "menu.edit"]);
+    assert.equal((await a.call("POST", "/api/auth/roles", { name: "x", permissions: ["nope"] })).status, 400);
+    assert.equal((await a.call("DELETE", "/api/auth/roles/read-only")).status, 200);
+    assert.equal((await a.call("DELETE", "/api/auth/roles/read-only")).status, 404);
+  });
+
+  test("role routes check permissions and origin", async () => {
+    const a = app({ permissions: CATALOG });
+    await a.signIn(ADMIN);
+    await a.call("POST", "/api/auth/team", { phone: STAFF, name: "Sam", roles: ["staff"] });
+    const foreign = await a.call("POST", "/api/auth/roles", { name: "x", permissions: [] }, { origin: "https://evil.example" });
+    assert.equal(foreign.status, 403);
+    a.reset();
+    await a.signIn(STAFF);
+    assert.equal((await a.call("GET", "/api/auth/roles")).status, 403);
+    assert.equal((await a.call("POST", "/api/auth/roles", { name: "x", permissions: [] })).status, 403);
   });
 });
 

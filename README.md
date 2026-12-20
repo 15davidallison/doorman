@@ -7,7 +7,10 @@ shared service.
   the codes; doorman never sees a real one. Only people on the team get a text. Every other number gets the same
   answer and no text, so a stranger costs nothing and the answer doesn't reveal who's on the team.
 - **Roles you define, checked on every request.** An app declares its roles and what each may do. Removing someone or
-  changing their role takes effect on their next request.
+  changing their role takes effect on their next request. Optionally, roles can be **managed at run time** from your
+  own settings screen, within a permission catalog you declare.
+- **Other ways in, same person.** Link an identity your app already verifies, such as a GitHub account, so someone
+  can sign in by phone or by GitHub and get the same access either way.
 - **Team management in your own screens.** Owners add, edit and remove people, pair devices and sign people out
   everywhere through a small API. doorman draws no UI: you get React hooks and build the screens to match your app.
 - **Devices.** A shared tablet pairs from a signed-in manager's phone and stays signed in while it's in use.
@@ -34,7 +37,7 @@ Install the peer dependencies for the entry points you use: `hono` for `…/hono
 | `@opinionatedsoftware/doorman/hono` | The routes to mount, plus `authenticate`, `requirePermission`, `sameOrigin` middleware |
 | `@opinionatedsoftware/doorman/dynamo` | `DynamoStore` and `doormanTable` (the table's shape for SST) |
 | `@opinionatedsoftware/doorman/client` | Browser fetch wrappers |
-| `@opinionatedsoftware/doorman/react` | `useDoorman`, `useSignIn`, `useTeam` |
+| `@opinionatedsoftware/doorman/react` | `useDoorman`, `useSignIn`, `useTeam`, `useRoles` |
 
 ## Quickstart
 
@@ -122,8 +125,8 @@ function SignIn({ onSignedIn }) {
 }
 ```
 
-`useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere and
-approve-pairing calls.
+`useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere,
+link/unlink-identity and approve-pairing calls. `useRoles(client)` does the same for a roles screen (managed roles).
 
 ## Roles and permissions
 
@@ -172,6 +175,84 @@ app.get("/api/summary", (c) => {
 - In tests, give a test principal the role and send its key (see "Local development and tests"):
   `await doorman.createTestPrincipal({ name: "Report runner", roles: ["viewer"] })`, then
   `Authorization: Bearer <key>`. `test/readme-permissions.test.ts` runs this example.
+
+## Managed roles
+
+By default an app's roles are fixed in code. To let people edit them from a settings screen instead, pass a
+**permission catalog**: every permission the app checks, with a description for the screen.
+
+```ts
+const doorman = createDoorman({
+  // ...
+  permissions: {
+    "menu.edit": "Change the menu",
+    "orders.view": "See orders",
+    "orders.refund": "Refund an order",
+  },
+  roles: {
+    // Code roles: listed with the rest, but changed only here, by a deploy.
+    owner: ["doorman.team", "doorman.roles.view", "menu.edit", "orders.view", "orders.refund"],
+    staff: ["menu.edit", "orders.view"],
+  },
+});
+```
+
+- **The roles in code stay authoritative.** They're listed as `source: "code"`, can't be changed or deleted at run time,
+  and their names can't be reused. A deploy changes them. Roles people create at run time are `source: "table"` and live
+  in the table. If a later deploy adds a code role with the same name as a table role, the code role wins.
+- A role may hold only catalog permissions, or `"*"`. `doorman.team`, `doorman.roles.view` and `doorman.roles.edit`
+  are always in the catalog. **Taking a permission out of the catalog revokes it** from every role.
+- **Two permissions govern roles:**
+  - **`doorman.roles.view`**: see the roles, their member counts and the catalog (`GET /roles`). `doorman.team` may
+    list them too, so a team screen can offer roles to grant.
+  - **`doorman.roles.edit`**: create, change and delete run-time roles (`POST /roles`, `PATCH /roles/:name`,
+    `DELETE /roles/:name`) with **any** catalog permission, whatever the editor holds. It's a delegation of trust,
+    like an admin's: an editor can widen a role they hold, or narrow a role held by someone senior to them. Give it
+    only to people you'd trust as an admin.
+- **Team grants stay bounded.** Granting a role to someone through the team API still needs every permission in the
+  role, and nobody can change people who outrank them. A grant is checked against the role as it is then; holders get
+  whatever the role holds later, which only role editors can change.
+- A change to a role applies on each holder's next request. A role that anyone holds can't be deleted, and a new role
+  can't take a name that anyone still holds (for example from a role since removed from code): change their roles
+  first, so nobody picks up permissions that weren't granted to them.
+- Edits are conditional: if someone else changed a role after you loaded it, yours is refused with `409` (reload and
+  try again).
+- `admin` stays built in and can't be created, changed or granted.
+- Each request reads the roles with one extra query on the table.
+
+Without a catalog nothing changes, and the `/roles` routes answer `404`.
+
+## Linked identities (sign in with GitHub, or anything else you verify)
+
+A person can have a phone number, linked identities, or both. An identity is `<provider>:<subject>`, e.g.
+`github:12345`. Use an ID that never changes (GitHub's numeric user ID), never a login or email that can be renamed.
+
+doorman doesn't talk to GitHub. Your app runs the OAuth flow, and once it knows the user's ID:
+
+```ts
+app.get("/api/github/callback", async (c) => {
+  const githubUserId = await verifyWithGitHub(c); // your OAuth code exchange
+  const r = await doorman.signInWith("github", String(githubUserId));
+  if (!r.ok) return c.redirect("/sign-in?failed=1"); // say no more than for a wrong code
+  auth.startSession(c, r.session); // the same session cookie as a phone sign-in
+  return c.redirect("/");
+});
+```
+
+- An identity nobody on the team has is refused (`unknown_identity`) and creates nothing.
+- **Add people** with a phone, identities, or both: `POST /team` with `{ "identities": ["github:12345"], "name": …,
+  "roles": […] }`.
+- **Existing members link their own** identities, never a manager for them: a manager who could attach an identity
+  they control to someone else's account could sign in as that person. Call `doorman.linkIdentity(principal,
+  "github", id)` from a route where the signed-in person has just verified that identity, e.g. an OAuth callback
+  started from a "Link GitHub" button. Carry that intent in the OAuth `state`, so a sign-in on a device where someone
+  else is still signed in never links to their account.
+- **Unlinking:** anyone may unlink their own identities, and a manager may unlink them from a member they can change
+  (`DELETE /team/:id/identities/:identity`). Someone's only way in (no phone, one identity) can't be unlinked: remove
+  the member instead. **Unlinking signs the person out everywhere**, so a session started through a compromised
+  account ends at once; they sign in again with what's left.
+- An identity on a configured admin works only while their number is in `admins`.
+- Devices and test principals can't have identities.
 
 ## Sessions
 
@@ -230,7 +311,15 @@ Without it, all of these are refused.
 
 Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answers are the same, and take the same
 time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
-`signin.failed`, `team.changed`, …) with phone numbers masked.
+`signin.failed`, `team.changed`, `role.changed`, …) with phone numbers masked.
+
+**Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
+`team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
+`team.identity_unlinked`, `team.device_paired`, `role.created`, `role.changed` (with the permissions `from` and to) and
+`role.deleted` (with what the role held). doorman doesn't store them: they go wherever the `log` option sends them,
+by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep them as long as
+your audit needs, for example by setting the function's log retention or sending these events to a log of their
+own.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 

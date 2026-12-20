@@ -1,6 +1,6 @@
 // Browser side: thin fetch wrappers over the routes in hono.ts. No UI: apps draw their own screens.
 
-import type { PrincipalKind, TeamMember } from "./doorman.ts";
+import type { ManagedRole, PermissionCatalog, PrincipalKind, TeamMember } from "./doorman.ts";
 
 export interface SignedIn {
   id: string;
@@ -56,12 +56,25 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
 
     team: {
       list: async () => (await call<{ team: TeamMember[] }>("GET", "/team")).team,
-      add: async (input: { phone: string; name: string; roles: string[] }) =>
+      /** A phone number, identities (e.g. `github:12345`), or both. */
+      add: async (input: { phone?: string; identities?: string[]; name: string; roles: string[] }) =>
         (await call<{ member: TeamMember }>("POST", "/team", input)).member,
       update: async (id: string, input: { name?: string; roles?: string[] }) =>
         (await call<{ member: TeamMember }>("PATCH", `/team/${enc(id)}`, input)).member,
       remove: (id: string) => call<{ ok: true }>("DELETE", `/team/${enc(id)}`),
       signOutEverywhere: (id: string) => call<{ ok: true }>("POST", `/team/${enc(id)}/sign-out`),
+      removeIdentity: async (id: string, identity: string) =>
+        (await call<{ member: TeamMember }>("DELETE", `/team/${enc(id)}/identities/${enc(identity)}`)).member,
+    },
+
+    /** Managed roles (apps with a permissions catalog). */
+    roles: {
+      list: () => call<{ roles: ManagedRole[]; catalog: PermissionCatalog }>("GET", "/roles"),
+      create: async (input: { name: string; permissions: string[] }) =>
+        (await call<{ role: ManagedRole }>("POST", "/roles", input)).role,
+      update: async (name: string, input: { permissions: string[] }) =>
+        (await call<{ role: ManagedRole }>("PATCH", `/roles/${enc(name)}`, input)).role,
+      remove: (name: string) => call<{ ok: true }>("DELETE", `/roles/${enc(name)}`),
     },
 
     pair: {
