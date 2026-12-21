@@ -182,6 +182,22 @@ describe("opt-out records", () => {
     await t.d.startSignIn(STAFF, IP, START);
     assert.deepEqual((await records(t, STAFF)).map((r) => r.type), ["opt_in"]);
   });
+
+  test("an opt-out record that can't be written changes nothing about the answer", async () => {
+    const t = await realApp();
+    t.codes.send = async () => {
+      throw new CodeProviderError("opted_out", "send: HTTP 400 (Twilio 21610)", true);
+    };
+    const put = t.store.put.bind(t.store);
+    t.store.put = async (item: Item, o) => {
+      if (item.type === "opt_out") throw new Error("throttled");
+      return put(item, o);
+    };
+    t.tick(31_000);
+    assert.deepEqual(await t.d.startSignIn(STAFF, IP, START), { ok: true }, "the same answer as for a stranger");
+    assert.deepEqual((await records(t, STAFF)).map((r) => r.type), ["opt_in"]);
+    assert.ok(t.events.some((e) => e.event === "signin.opt_out_failed"));
+  });
 });
 
 describe("over HTTP", () => {

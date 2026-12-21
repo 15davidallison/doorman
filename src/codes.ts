@@ -15,8 +15,8 @@ export interface CodeProvider {
 
 export class CodeProviderError extends Error {
   /**
-   * "rate_limited": the provider refused because of its own limits. "opted_out": the recipient has opted out of
-   * texts (e.g. replied STOP), so the provider refused. "unavailable": anything else.
+   * "rate_limited": the provider refused because of its own limits. "opted_out": the provider refused because the
+   * recipient has unsubscribed from texts. "unavailable": anything else.
    */
   readonly reason: "rate_limited" | "opted_out" | "unavailable";
   /** True when the provider answered with a refusal, so nothing was sent. False when that's unknown (no answer). */
@@ -58,7 +58,7 @@ export interface TwilioVerifyOptions {
  * Twilio Verify over its REST API (no SDK): Twilio makes the code, texts it, expires it and checks it.
  * https://www.twilio.com/docs/verify/api
  */
-/** Twilio's error for a recipient who has opted out of texts. https://www.twilio.com/docs/api/errors/21610 */
+/** Twilio's "Attempt to send to unsubscribed recipient". https://www.twilio.com/docs/api/errors/21610 */
 const OPTED_OUT = 21610;
 
 export function twilioVerify(opts: TwilioVerifyOptions): CodeProvider {
@@ -78,7 +78,6 @@ export function twilioVerify(opts: TwilioVerifyOptions): CodeProvider {
     // Twilio's error body carries a numeric code and a message; never the code or anything secret.
     const body = (await r.json().catch(() => ({}))) as { code?: number; message?: string };
     const detail = `${what}: HTTP ${r.status}${body.code ? ` (Twilio ${body.code})` : ""}`;
-    // 21610: the recipient replied STOP (or another opt-out keyword) and Twilio blocks texts to them.
     const reason = body.code === OPTED_OUT ? "opted_out" : r.status === 429 ? "rate_limited" : "unavailable";
     throw new CodeProviderError(reason, detail, true);
   };

@@ -355,8 +355,8 @@ the app's table:
   User-Agent, the page (origin and path), the person (principal ID) and, after the send, Twilio's Verification SID,
   which matches the record to Twilio's own logs. If the record can't be written, no text is sent. These are the
   details the CTIA's Messaging Principles and Best Practices (5.1.2) list for documenting opt-in.
-- **Opt-out.** A reply of STOP is handled by Twilio, which then refuses texts to that number until it replies START.
-  When Twilio refuses a send for that reason (error 21610), doorman writes an `opt_out` record.
+- **Opt-out.** When the provider refuses a send because the recipient has unsubscribed (Twilio error
+  [21610](https://www.twilio.com/docs/api/errors/21610)), doorman writes an `opt_out` record.
 - **Nothing for strangers.** Numbers that aren't on the team are never texted, so nothing about them is stored. The
   fixed-code provider sends nothing and records nothing.
 - **Kept indefinitely.** Records have no expiry, and removing someone from the team leaves them, since they're

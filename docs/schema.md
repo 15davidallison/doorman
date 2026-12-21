@@ -49,8 +49,8 @@ Times other than `expires` are epoch milliseconds.
   screen showed. `ip` is the rate-limit key of the request (an IPv4 address, or an IPv6 /64 network); `userAgent` and
   `page` (origin and path only) are what the browser sent. `principalId` is absent for a configured admin's first
   request, before their principal exists. `providerRef` is the provider's ID for the send (a Twilio Verification
-  SID). An `opt_out` (`method: "provider_refused"`) is written when the provider refuses a send because the number
-  opted out (Twilio 21610); `detail` is the provider's error.
+  SID). An `opt_out` (`method: "provider_refused"`) is written when the provider refuses a send because the recipient
+  has unsubscribed (Twilio 21610); `detail` is the provider's error.
 - A `CONSENT_NOTICE` key ends in a hash of the wording and terms URL, so a notice reworded under an unchanged version
   gets an item of its own and earlier records keep pointing at what they were shown.
 

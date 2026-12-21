@@ -622,9 +622,11 @@ export function createDoorman(opts: DoormanOptions) {
       log("signin.send_failed", { phone: maskPhone(phone), reason: known ? e.reason : "error", detail: String((e as Error).message) });
       if (counted && known && e.notSent) await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S);
       if (counted && known && e.reason === "opted_out") {
-        // The provider says this number opted out (e.g. replied STOP): keep that too.
-        await recordConsent(phone, { type: "opt_out", method: "provider_refused", detail: String(e.message).slice(0, 200), ...who });
-        log("signin.opted_out", { phone: maskPhone(phone) });
+        // The provider refused because the recipient unsubscribed: keep that too. The answer stays the same either way.
+        await recordConsent(phone, { type: "opt_out", method: "provider_refused", detail: String(e.message).slice(0, 200), ...who }).then(
+          () => log("signin.opted_out", { phone: maskPhone(phone) }),
+          (err) => log("signin.opt_out_failed", { phone: maskPhone(phone), detail: String((err as Error).message) }),
+        );
       }
     }
     return { ok: true }; // the same as for a stranger, whatever the provider said

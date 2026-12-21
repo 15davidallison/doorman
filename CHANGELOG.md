@@ -15,7 +15,7 @@ items and rewrites nothing (`docs/schema.md`).
   version), the client address, User-Agent, page (origin and path), and the principal. If it can't be written,
   nothing is sent. `twilioVerify` returns the Verification SID, which is added to the record, so it can be matched
   with Twilio's own logs. Strangers' numbers and the fixed-code provider record nothing.
-- When Twilio refuses a send because the number opted out (error 21610, e.g. after a STOP reply), an `opt_out`
+- When the provider refuses a send because the recipient has unsubscribed (Twilio error 21610), an `opt_out`
   record, and `CodeProviderError` has a new reason, `opted_out`.
 - Records never expire. The README's "Consent records" shows how to read them for a number.
 - `startSignIn(phone, ip, context?)` takes the consent version, User-Agent and page; `doormanHono` fills in the last
