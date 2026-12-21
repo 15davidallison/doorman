@@ -49,7 +49,9 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
         throw e;
       }
     },
-    start: (phone: string) => call<{ ok: true }>("POST", "/start", { phone }),
+    /** `consentVersion`: the version of the consent notice the screen shows (required when the app sets `consent`). */
+    start: (phone: string, opts: { consentVersion?: string } = {}) =>
+      call<{ ok: true }>("POST", "/start", { phone, consentVersion: opts.consentVersion }),
     check: async (phone: string, code: string) =>
       (await call<{ principal: SignedIn }>("POST", "/check", { phone, code })).principal,
     signOut: () => call<{ ok: true }>("POST", "/sign-out"),

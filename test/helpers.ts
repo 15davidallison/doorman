@@ -7,6 +7,14 @@ export const STAFF = "+12025550102";
 export const STRANGER = "+12025550199";
 export const IP = "192.0.2.1";
 
+/** The consent notice every test app shows, and the request context of a screen that shows it. */
+export const CONSENT = {
+  version: "2030-01-01",
+  notice: "Message and data rates may apply. Terms and Privacy Policy",
+  termsUrl: "/terms",
+};
+export const START = { consentVersion: CONSENT.version };
+
 export const ROLES = {
   owner: ["doorman.team", "menu.edit", "hours.edit", "hot.press"],
   staff: ["hot.press", "menu.edit"],
@@ -25,6 +33,7 @@ export function setup(over: Partial<DoormanOptions> = {}) {
     testSignIn: true,
     roles: ROLES,
     admins: [ADMIN],
+    consent: CONSENT,
     log: (event, data) => events.push({ event, data }),
     now,
     minSignInMs: 0,
@@ -39,7 +48,7 @@ export function setup(over: Partial<DoormanOptions> = {}) {
 /** Signs `phone` in with the fixed code (moving the clock past the per-number limit first). */
 export async function signIn(d: ReturnType<typeof setup>["d"], phone: string, tick: (ms: number) => void) {
   tick(31_000);
-  const s = await d.startSignIn(phone, IP);
+  const s = await d.startSignIn(phone, IP, START);
   if (!s.ok) throw new Error(`start failed: ${s.error}`);
   const r = await d.checkSignIn(phone, "123456", IP);
   if (!r.ok) throw new Error(`check failed: ${r.error}`);

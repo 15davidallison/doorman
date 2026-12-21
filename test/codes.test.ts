@@ -42,6 +42,16 @@ describe("twilioVerify", () => {
     assert.equal(await twilioVerify({ ...opts, fetch: none.f }).check("+12025550100", "123456"), false);
   });
 
+  test("returns the verification's SID as the send's ref", async () => {
+    const { f } = fakeFetch(() => json(201, { sid: "VEexample", status: "pending" }));
+    assert.deepEqual(await twilioVerify({ ...opts, fetch: f }).send("+12025550100"), { ref: "VEexample" });
+  });
+
+  test("an opted-out recipient (Twilio 21610) is its own refusal", async () => {
+    const stopped = fakeFetch(() => json(400, { code: 21610, message: "Attempt to send to unsubscribed recipient" }));
+    await assert.rejects(twilioVerify({ ...opts, fetch: stopped.f }).send("+12025550100"), { reason: "opted_out", notSent: true });
+  });
+
   test("maps Twilio's refusals", async () => {
     const limited = fakeFetch(() => json(429, { code: 60203, message: "Max send attempts reached" }));
     await assert.rejects(twilioVerify({ ...opts, fetch: limited.f }).send("+12025550100"), (e: unknown) => {

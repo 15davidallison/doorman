@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDoorman, DoormanError, fixedCode, MemoryStore } from "../src/index.ts";
-import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, STRANGER, setup, signIn } from "./helpers.ts";
+import { ADMIN, CONSENT, IP, OWNER, ROLES, recordingProvider, STAFF, START, STRANGER, setup, signIn } from "./helpers.ts";
 
 const DAY = 86400_000;
 
@@ -19,7 +19,7 @@ describe("configuration", () => {
   });
   test("admin is built in and can't be redefined", () => {
     assert.throws(
-      () => createDoorman({ store: new MemoryStore(), codes: recordingProvider(), roles: { admin: [] } }),
+      () => createDoorman({ store: new MemoryStore(), codes: recordingProvider(), consent: CONSENT, roles: { admin: [] } }),
       /built in/,
     );
   });
@@ -39,7 +39,7 @@ describe("sign-in", () => {
   test("a stranger gets the same answer and no text", async () => {
     const codes = recordingProvider();
     const { d } = setup({ codes });
-    assert.deepEqual(await d.startSignIn(STRANGER, IP), { ok: true });
+    assert.deepEqual(await d.startSignIn(STRANGER, IP, START), { ok: true });
     assert.deepEqual(codes.sent, []);
     assert.deepEqual(await d.checkSignIn(STRANGER, "424242", IP), { ok: false, error: "invalid_code" });
   });
@@ -51,7 +51,7 @@ describe("sign-in", () => {
     assert.ok(admin.ok);
     await d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
     tick(31_000);
-    assert.deepEqual(await d.startSignIn("(202) 555-0102", IP), { ok: true });
+    assert.deepEqual(await d.startSignIn("(202) 555-0102", IP, START), { ok: true });
     assert.deepEqual(codes.sent, [STAFF]);
     assert.deepEqual(await d.checkSignIn(STAFF, "000000", IP), { ok: false, error: "invalid_code" });
     const r = await d.checkSignIn(STAFF, "424242", IP);
@@ -61,15 +61,15 @@ describe("sign-in", () => {
 
   test("rejects a malformed number", async () => {
     const { d } = setup();
-    assert.deepEqual(await d.startSignIn("12345", IP), { ok: false, error: "invalid_phone" });
+    assert.deepEqual(await d.startSignIn("12345", IP, START), { ok: false, error: "invalid_phone" });
   });
 
   test("one code per number per 30 seconds", async () => {
     const { d, tick } = setup();
-    assert.ok((await d.startSignIn(ADMIN, IP)).ok);
-    assert.deepEqual(await d.startSignIn(ADMIN, IP), { ok: false, error: "rate_limited" });
+    assert.ok((await d.startSignIn(ADMIN, IP, START)).ok);
+    assert.deepEqual(await d.startSignIn(ADMIN, IP, START), { ok: false, error: "rate_limited" });
     tick(31_000);
-    assert.ok((await d.startSignIn(ADMIN, IP)).ok);
+    assert.ok((await d.startSignIn(ADMIN, IP, START)).ok);
   });
 
   test("limits wrong guesses per number", async () => {
@@ -84,16 +84,16 @@ describe("sign-in", () => {
     const admin = await d.checkSignIn(ADMIN, "424242", IP);
     assert.ok(admin.ok);
     await d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    assert.ok((await d.startSignIn(STAFF, IP)).ok);
+    assert.ok((await d.startSignIn(STAFF, IP, START)).ok);
     tick(31_000);
-    assert.deepEqual(await d.startSignIn(STAFF, IP), { ok: false, error: "unavailable" });
-    assert.deepEqual(await d.startSignIn(STRANGER, IP), { ok: false, error: "unavailable" });
+    assert.deepEqual(await d.startSignIn(STAFF, IP, START), { ok: false, error: "unavailable" });
+    assert.deepEqual(await d.startSignIn(STRANGER, IP, START), { ok: false, error: "unavailable" });
     assert.deepEqual(codes.sent, [STAFF]);
   });
 
   test("logs mask phone numbers", async () => {
     const { d, events } = setup();
-    await d.startSignIn(STRANGER, IP);
+    await d.startSignIn(STRANGER, IP, START);
     assert.ok(!JSON.stringify(events).includes("5550199"));
     assert.ok(JSON.stringify(events).includes("…0199"));
   });
@@ -285,7 +285,7 @@ describe("test principals", () => {
 
   test("don't exist without testSignIn", async () => {
     const store = new MemoryStore();
-    const d = createDoorman({ store, codes: recordingProvider(), roles: ROLES });
+    const d = createDoorman({ store, codes: recordingProvider(), consent: CONSENT, roles: ROLES });
     await assert.rejects(d.createTestPrincipal({ name: "CI", roles: ["staff"] }), { code: "forbidden" });
     // even a key planted in the table is ignored
     const dev = createDoorman({ store, codes: fixedCode("123456"), testSignIn: true, roles: ROLES });
@@ -298,7 +298,7 @@ test("sign-in answers take the same minimum time for strangers and the team", as
   const { d } = setup({ minSignInMs: 150 });
   for (const phone of [STRANGER, ADMIN]) {
     const t0 = performance.now();
-    await d.startSignIn(phone, IP);
+    await d.startSignIn(phone, IP, START);
     assert.ok(performance.now() - t0 >= 145, phone);
   }
 });

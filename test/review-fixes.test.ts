@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createDoorman, fixedCode, type Item, MemoryStore, type Store } from "../src/index.ts";
-import { ADMIN, IP, OWNER, recordingProvider, ROLES, STAFF, STRANGER, setup, signIn } from "./helpers.ts";
+import { ADMIN, IP, OWNER, ROLES, recordingProvider, STAFF, START, STRANGER, setup, signIn } from "./helpers.ts";
 
 const OTHER_IP = "198.51.100.7";
 
@@ -43,12 +43,12 @@ describe("rate limits", () => {
     const codes = recordingProvider("424242");
     const t = setup({ codes, admins: [ADMIN, STAFF] });
     for (let i = 0; i < 6; i++) {
-      await t.d.startSignIn(STAFF, OTHER_IP);
+      await t.d.startSignIn(STAFF, OTHER_IP, START);
       t.tick(31_000);
     }
-    assert.deepEqual(await t.d.startSignIn(STAFF, OTHER_IP), { ok: false, error: "rate_limited" });
+    assert.deepEqual(await t.d.startSignIn(STAFF, OTHER_IP, START), { ok: false, error: "rate_limited" });
     const before = codes.sent.length;
-    assert.ok((await t.d.startSignIn(STAFF, IP)).ok);
+    assert.ok((await t.d.startSignIn(STAFF, IP, START)).ok);
     assert.equal(codes.sent.length, before + 1);
   });
 
@@ -67,7 +67,7 @@ describe("rate limits", () => {
     t.tick(86_400_000); // a fresh day for every number
     for (const phone of [ADMIN, STAFF, STRANGER]) {
       const answers = [];
-      for (let i = 0; i < 3; i++) answers.push(await t.d.startSignIn(phone, `198.51.100.${i + 10}`));
+      for (let i = 0; i < 3; i++) answers.push(await t.d.startSignIn(phone, `198.51.100.${i + 10}`, START));
       assert.deepEqual(answers, [{ ok: true }, { ok: true }, { ok: false, error: "rate_limited" }], phone);
     }
   });
@@ -78,12 +78,12 @@ describe("rate limits", () => {
     const admin = await t.d.checkSignIn(ADMIN, "424242", IP); // no text needed
     assert.ok(admin.ok);
     await t.d.addPerson(admin.principal, { phone: STAFF, name: "Sam", roles: ["staff"] });
-    assert.ok((await t.d.startSignIn(OWNER, IP)).ok); // a stranger: nothing sent
+    assert.ok((await t.d.startSignIn(OWNER, IP, START)).ok); // a stranger: nothing sent
     await t.d.addPerson(admin.principal, { phone: OWNER, name: "Olive", roles: ["owner"] });
     t.tick(31_000);
-    assert.ok((await t.d.startSignIn(OWNER, IP)).ok); // uses the day's only text
+    assert.ok((await t.d.startSignIn(OWNER, IP, START)).ok); // uses the day's only text
     for (const phone of [ADMIN, STAFF, STRANGER]) {
-      assert.deepEqual(await t.d.startSignIn(phone, OTHER_IP), { ok: false, error: "unavailable" }, phone);
+      assert.deepEqual(await t.d.startSignIn(phone, OTHER_IP, START), { ok: false, error: "unavailable" }, phone);
     }
     assert.deepEqual(codes.sent, [OWNER]);
   });
@@ -95,7 +95,7 @@ describe("rate limits", () => {
     assert.ok(admin.ok);
     const members = ["+12025550111", "+12025550112", "+12025550113", "+12025550114", "+12025550115"];
     for (const [i, phone] of members.entries()) await t.d.addPerson(admin.principal, { phone, name: `M${i}`, roles: ["staff"] });
-    await Promise.all(members.map((phone, i) => t.d.startSignIn(phone, `192.0.2.${10 + i}`)));
+    await Promise.all(members.map((phone, i) => t.d.startSignIn(phone, `192.0.2.${10 + i}`, START)));
     assert.equal(codes.sent.length, 2);
   });
 
@@ -110,10 +110,10 @@ describe("rate limits", () => {
       },
     };
     const t = setup({ codes: flaky, limits: { textsPerDay: 1 } });
-    assert.deepEqual(await t.d.startSignIn(ADMIN, IP), { ok: true }); // the same answer as for a stranger
+    assert.deepEqual(await t.d.startSignIn(ADMIN, IP, START), { ok: true }); // the same answer as for a stranger
     down = false;
     t.tick(31_000);
-    assert.ok((await t.d.startSignIn(ADMIN, IP)).ok);
+    assert.ok((await t.d.startSignIn(ADMIN, IP, START)).ok);
     assert.deepEqual(codes.sent, [ADMIN]);
   });
 });

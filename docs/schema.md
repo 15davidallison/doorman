@@ -1,4 +1,4 @@
-# Table schema (version 2)
+# Table schema (version 3)
 
 One DynamoDB table per app: partition key `pk` (string), sort key `sk` (string), TTL attribute `expires` (epoch
 seconds). DynamoDB deletes expired items lazily, so doorman also ignores any item whose `expires` has passed.
@@ -14,6 +14,8 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 | `PAIR` | pairing code (8 characters, no dash) | `tokenHash`, `principalId`? (set on approval) | 10 minutes |
 | `RATE` | `<limit key>#<window s>#<window number>` | `n` | end of window |
 | `SETTINGS` | `admins` | `phones` (the `admins` list last seen, E.164, sorted) | never |
+| `CONSENT#<E.164>` | `<ISO 8601 time>#<random>` | `type` (`opt_in`/`opt_out`), `at`, `channel` (`sms`), `method`, `principalId`?; opt-in: `notice`, `version`, `ip`, `userAgent`?, `page`?, `providerRef`?; opt-out: `detail` | never |
+| `CONSENT_NOTICE` | `<version>#<hash>` | `version`, `notice` (exact wording), `termsUrl`, `createdAt` | never |
 
 Times other than `expires` are epoch milliseconds.
 
@@ -41,8 +43,21 @@ Times other than `expires` are epoch milliseconds.
   are conditional on `rev`. A role's permissions that the
   catalog no longer lists are ignored when read. A principal's role that has no `ROLE` item grants nothing.
 
+- `CONSENT#` items are consent evidence, one per event, never changed except to add `providerRef` after the send.
+  An `opt_in` is written before every real text (`method: "sign_in_form"`), only for numbers on the team and only
+  with a real code provider; if the write fails, nothing is sent. `notice` is the `CONSENT_NOTICE` key of what the
+  screen showed. `ip` is the rate-limit key of the request (an IPv4 address, or an IPv6 /64 network); `userAgent` and
+  `page` (origin and path only) are what the browser sent. `principalId` is absent for a configured admin's first
+  request, before their principal exists. `providerRef` is the provider's ID for the send (a Twilio Verification
+  SID). An `opt_out` (`method: "provider_refused"`) is written when the provider refuses a send because the recipient
+  has unsubscribed (Twilio 21610); `detail` is the provider's error.
+- A `CONSENT_NOTICE` key ends in a hash of the wording and terms URL, so a notice reworded under an unchanged version
+  gets an item of its own and earlier records keep pointing at what they were shown.
+
 ## Version history
 
+- **3** (v0.3.0): adds `CONSENT#<E.164>` and `CONSENT_NOTICE`. Nothing is rewritten, and nothing earlier releases
+  read changes, so a rollback keeps working (it then records no consent).
 - **2** (v0.2.0): adds `IDENTITY`, `ROLE`, `PRINCIPAL.identities` and `PRINCIPAL.identitiesRev`; `PRINCIPAL.phone` becomes
   optional for people. Nothing is rewritten. v0.1 releases read a version 2 table, ignoring the new items, so a
   rollback keeps working (run-time roles then grant nothing; identity-only people can't sign in).

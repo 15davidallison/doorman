@@ -71,6 +71,7 @@ Serve the API through CloudFront, and have the distribution add the `OriginVerif
 import { Hono } from "hono";
 import { Resource } from "sst";
 import { createDoorman, twilioVerify } from "@opinionatedsoftware/doorman";
+import { CONSENT } from "../shared/consent"; // the same notice the sign-in screen shows (below)
 import { DynamoStore } from "@opinionatedsoftware/doorman/dynamo";
 import { cloudFrontViewerIp, type DoormanEnv, doormanHono } from "@opinionatedsoftware/doorman/hono";
 
@@ -81,6 +82,7 @@ const doorman = createDoorman({
     apiKeySecret: Resource.TwilioApiKeySecret.value,
     serviceSid: Resource.TwilioVerifyServiceSid.value,
   }),
+  consent: CONSENT,
   roles: {
     owner: ["doorman.team", "menu.edit", "orders.refund"],
     staff: ["menu.edit"],
@@ -103,7 +105,17 @@ app.post("/api/menu", auth.requirePermission("menu.edit"), async (c) => {
 });
 ```
 
-**3. The screens** (React):
+**3. The consent notice**, shared by the API and the screens (`shared/consent.ts`):
+
+```ts
+export const CONSENT = {
+  version: "2030-01-01", // change it whenever the wording or the terms page changes
+  notice: "Message and data rates may apply. Terms and Privacy Policy",
+  termsUrl: "/terms",
+};
+```
+
+**4. The screens** (React):
 
 ```tsx
 import { doormanClient } from "@opinionatedsoftware/doorman/client";
@@ -119,9 +131,11 @@ function App() {
 }
 
 function SignIn({ onSignedIn }) {
-  const s = useSignIn(client, onSignedIn);
-  // Render a phone form that calls s.start(phone) on submit, then a code form that calls s.check(code) on submit.
-  // s.error is "invalid_phone", "invalid_code", "rate_limited", "unavailable", "bad_request" or "network".
+  const s = useSignIn(client, onSignedIn, { consentVersion: CONSENT.version });
+  // Render a phone form that calls s.start(phone) on submit, showing CONSENT.notice with a link to CONSENT.termsUrl
+  // next to the button, then a code form that calls s.check(code) on submit.
+  // s.error is "invalid_phone", "invalid_code", "rate_limited", "unavailable", "consent_required", "bad_request" or
+  // "network". "consent_required" means the page is older than the API: reload it.
 }
 ```
 
@@ -286,6 +300,7 @@ createDoorman({
   // ...
   testSignIn,
   codes: testSignIn ? fixedCode(Resource.DevSignInCode.value) : twilioVerify({ /* ... */ }),
+  consent: CONSENT, // checked with the fixed code too, so your stage behaves like production
 });
 ```
 
@@ -311,7 +326,8 @@ Without it, all of these are refused.
 
 Sign-in is rate limited, texting has daily ceilings (`limits`), and sign-in answers are the same, and take the same
 time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
-`signin.failed`, `team.changed`, `role.changed`, …) with phone numbers masked.
+`signin.failed`, `signin.consent_recorded`, `signin.opted_out`, `team.changed`, `role.changed`, …) with phone
+numbers masked.
 
 **Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
 `team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
@@ -322,6 +338,42 @@ your audit needs, for example by setting the function's log retention or sending
 own.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
+
+## Consent records
+
+Texting a sign-in code needs the recipient's consent, and evidence of it. In the US and Canada, Twilio's
+[Verify consent policy](https://www.twilio.com/docs/verify/consent-opt-in) asks the screen where a code is requested
+to show "Message and data rates may apply" with a link to your Terms and Privacy Policy, and asks you to store
+evidence of each consent event and give it to Twilio on request. Twilio doesn't keep it for you. doorman does, in
+the app's table:
+
+- **What the screen shows** is the app's `consent` notice: its exact wording, the terms link, and a version. A real
+  code provider requires one. The screen sends the version it showed with each code request, and requests without
+  the current version are refused, so a record always names what the person saw.
+- **Opt-in, before every text.** Entering a number under the notice and asking for a code is the consent. Before
+  each real text doorman writes a record: the time, the number, the notice, the client address, the browser's
+  User-Agent, the page (origin and path), the person (principal ID) and, after the send, Twilio's Verification SID,
+  which matches the record to Twilio's own logs. If the record can't be written, no text is sent. These are the
+  details the CTIA's Messaging Principles and Best Practices (5.1.2) list for documenting opt-in.
+- **Opt-out.** When the provider refuses a send because the recipient has unsubscribed (Twilio error
+  [21610](https://www.twilio.com/docs/api/errors/21610)), doorman writes an `opt_out` record.
+- **Nothing for strangers.** Numbers that aren't on the team are never texted, so nothing about them is stored. The
+  fixed-code provider sends nothing and records nothing.
+- **Kept indefinitely.** Records have no expiry, and removing someone from the team leaves them, since they're
+  evidence of texts that were sent. Say so in your privacy policy.
+
+To read one number's records (for example when Twilio asks), query its partition and the notices they name:
+
+```sh
+aws dynamodb query --table-name <table> \
+  --key-condition-expression "pk = :pk" \
+  --expression-attribute-values '{":pk":{"S":"CONSENT#+12025550123"}}'
+aws dynamodb query --table-name <table> \
+  --key-condition-expression "pk = :pk" \
+  --expression-attribute-values '{":pk":{"S":"CONSENT_NOTICE"}}'
+```
+
+The layout is in [docs/schema.md](docs/schema.md).
 
 ## Storage
 
@@ -335,7 +387,8 @@ One table per app, shaped like `doormanTable` (`pk`, `sk`, TTL on `expires`). Th
 2. A Verify service (code length 6), with Fraud Guard on and Geo Permissions limited to your countries.
 3. An API key for the server (not the account's auth token), stored as secrets.
 
-Recipients must consent to receive codes under [Twilio's Messaging Policy](https://www.twilio.com/en-us/legal/messaging-policy).
+Recipients must consent to receive codes under [Twilio's Messaging Policy](https://www.twilio.com/en-us/legal/messaging-policy):
+show the notice and keep the records described in [Consent records](#consent-records).
 
 ## Development
 

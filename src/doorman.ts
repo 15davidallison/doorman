@@ -64,9 +64,41 @@ export interface SessionTimes {
   maxDays?: number;
 }
 
+/**
+ * What the screen where a code is requested shows about texts, so each consent can be recorded against it. Required
+ * with a real code provider.
+ */
+export interface ConsentNotice {
+  /**
+   * Names this notice and the terms it links to, e.g. "2026-12-20" (1-40 of A-Z, a-z, 0-9, ".", "_", "-"). Change it
+   * whenever the notice or the terms page changes. The sign-in screen sends the version it showed.
+   */
+  version: string;
+  /** The notice's exact wording, e.g. "Message and data rates may apply. Terms and Privacy Policy". */
+  notice: string;
+  /** The Terms and Privacy Policy the notice links to: an https URL or a path on the app. */
+  termsUrl: string;
+}
+
+/** About a code request, from the request itself. Kept with the consent record. */
+export interface SignInContext {
+  /** The consent notice version the screen showed. Required when `consent` is set. */
+  consentVersion?: string;
+  /** The browser's User-Agent. */
+  userAgent?: string;
+  /** The page the code was requested from. Only its origin and path are kept. */
+  page?: string;
+}
+
 export interface DoormanOptions {
   store: Store;
   codes: CodeProvider;
+  /**
+   * The consent notice next to the phone field. Required with a real code provider: before each text, doorman
+   * records that the number's owner asked for it under this notice (see the README's "Consent records"), and code
+   * requests that don't name this version are refused.
+   */
+  consent?: ConsentNotice;
   /**
    * Allows the fixed-code provider and test API keys. Off unless set to true: turn it on only for local development
    * and stages nobody else can reach.
@@ -99,7 +131,8 @@ export interface DoormanOptions {
   now?: () => number;
 }
 
-export type SignInError = "invalid_phone" | "invalid_code" | "rate_limited" | "unavailable";
+/** `consent_required`: the request didn't name the current consent notice version (an old or broken screen). */
+export type SignInError = "invalid_phone" | "invalid_code" | "rate_limited" | "unavailable" | "consent_required";
 export type StartResult = { ok: true } | { ok: false; error: SignInError };
 export type CheckResult = { ok: true; session: Session; principal: Principal } | { ok: false; error: SignInError };
 /** `unknown_identity`: no principal is linked to it. Tell the person no more than you would for a wrong code. */
@@ -182,6 +215,44 @@ function checkCatalog(input: unknown): PermissionCatalog {
   return out;
 }
 
+const CONSENT_VERSION_RE = /^[A-Za-z0-9._-]{1,40}$/;
+
+function checkConsent(c: ConsentNotice): ConsentNotice {
+  if (!c || typeof c !== "object") throw new Error("doorman: consent must be { version, notice, termsUrl }");
+  if (typeof c.version !== "string" || !CONSENT_VERSION_RE.test(c.version)) {
+    throw new Error('doorman: consent.version must be 1-40 of A-Z, a-z, 0-9, ".", "_", "-"');
+  }
+  if (typeof c.notice !== "string" || c.notice.trim().length === 0 || c.notice.length > 1000) {
+    throw new Error("doorman: consent.notice must be the notice's wording, 1-1000 characters");
+  }
+  if (typeof c.termsUrl !== "string" || !/^(https:\/\/[^\s]+|\/[^\s]*)$/.test(c.termsUrl) || c.termsUrl.length > 500) {
+    throw new Error("doorman: consent.termsUrl must be an https URL or a path starting with /");
+  }
+  return { version: c.version, notice: c.notice, termsUrl: c.termsUrl };
+}
+
+/** Printable text, at most `max` characters, or undefined. For what a client reports about itself. */
+const reported = (v: unknown, max: number) => {
+  if (typeof v !== "string") return undefined;
+  const t = [...v]
+    .filter((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127)
+    .join("")
+    .trim()
+    .slice(0, max);
+  return t.length > 0 ? t : undefined;
+};
+
+/** A page's origin and path, without query or fragment (they can carry tokens). */
+const pageOf = (v: unknown) => {
+  if (typeof v !== "string" || v.length > 2000) return undefined;
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" || u.protocol === "http:" ? reported(`${u.origin}${u.pathname}`, 300) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const sha = (s: string) => createHash("sha256").update(s).digest("base64url");
 const token = () => randomBytes(32).toString("base64url");
 
@@ -231,6 +302,13 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   if (codes.kind === "fixed" && !testSignIn) throw new Error("doorman: the fixed-code provider needs testSignIn: true");
+  const consent = opts.consent === undefined ? undefined : checkConsent(opts.consent);
+  if (codes.kind === "real" && !consent) {
+    throw new Error("doorman: a real code provider needs consent: { version, notice, termsUrl }, what the sign-in screen shows");
+  }
+  // The notice's key holds a hash of its wording, so a wording change under an unchanged version can't make earlier
+  // records point at text they weren't given.
+  const noticeKey = consent && `${consent.version}#${sha(`${consent.notice}\n${consent.termsUrl}`).slice(0, 16)}`;
   if (own(opts.roles, ADMIN_ROLE)) throw new Error(`doorman: "${ADMIN_ROLE}" is built in and can't be redefined`);
   const managed = opts.permissions !== undefined;
   const catalog: PermissionCatalog = managed ? checkCatalog(opts.permissions) : {};
@@ -448,16 +526,42 @@ export function createDoorman(opts: DoormanOptions) {
     typeof provider === "string" && typeof subject === "string" ? parseIdentity(`${provider}:${subject}`) : undefined;
   const providerOf = (identity: string) => identity.slice(0, identity.indexOf(":"));
 
+  // ---------- consent records ----------
+  // Evidence that each text was asked for, under which notice: kept forever (no `expires`), as messaging rules ask
+  // senders to keep proof of consent and of opt-outs. Only numbers that are really texted get one.
+
+  let noticeSaved: Promise<unknown> | undefined;
+  /** Writes the notice's wording once per process (and once per table: the key includes a hash of it). */
+  const saveNotice = (c: ConsentNotice, key: string) => {
+    noticeSaved ??= store
+      .put({ pk: "CONSENT_NOTICE", sk: key, version: c.version, notice: c.notice, termsUrl: c.termsUrl, createdAt: now() }, { ifAbsent: true })
+      .catch((e) => {
+        noticeSaved = undefined;
+        throw e;
+      });
+    return noticeSaved;
+  };
+
+  /** Records a consent event for `phone` and returns its sort key. */
+  async function recordConsent(phone: string, fields: Record<string, unknown>) {
+    const sk = `${new Date(now()).toISOString()}#${randomBytes(6).toString("base64url")}`;
+    await store.put({ pk: `CONSENT#${phone}`, sk, at: now(), channel: "sms", ...fields });
+    return sk;
+  }
+
   // ---------- sign-in by phone code ----------
 
   /**
    * Texts a code if the number belongs to the team. Every number gets the same answers, team or not: a stranger
    * costs nothing and the reply doesn't say who's on the team.
    */
-  const startSignIn = (input: string, ip: string) => padded((signal) => startSignInNow(input, ip, signal));
-  async function startSignInNow(input: string, ip: string, signal?: AbortSignal): Promise<StartResult> {
+  const startSignIn = (input: string, ip: string, ctx: SignInContext = {}) =>
+    padded((signal) => startSignInNow(input, ip, ctx, signal));
+  async function startSignInNow(input: string, ip: string, ctx: SignInContext, signal?: AbortSignal): Promise<StartResult> {
     const phone = parsePhone(input);
     if (!phone) return { ok: false, error: "invalid_phone" };
+    // Before anything about the number, so the answer says nothing about it.
+    if (consent && ctx?.consentVersion !== consent.version) return { ok: false, error: "consent_required" };
     if (
       !(await within(`start:ip:${ip}`, 30, 3600)) ||
       !(await within(`start:${phone}:ip:${ip}`, 1, 30)) ||
@@ -471,20 +575,59 @@ export function createDoorman(opts: DoormanOptions) {
       log("signin.text_cap", { max: textsPerDay });
       return { ok: false, error: "unavailable" } as const;
     };
-    if (!(await knownPhone(phone))) {
+    const holder = await lookupPhone(phone);
+    if (!holder && !admins.has(phone)) {
       if (codes.kind === "real" && Number((await store.get("RATE", day))?.n ?? 0) >= textsPerDay) return capped();
       log("signin.unknown", { phone: maskPhone(phone) });
       return { ok: true };
     }
     const counted = codes.kind === "real";
     if (counted && (await store.add("RATE", day, "n", 1, sec() + 2 * DAY_S)) > textsPerDay) return capped();
+    // A real text: record the consent first. If that write fails, nothing is sent.
+    let consentKey: string | undefined;
+    const who = holder ? { principalId: holder.id } : {};
+    if (counted && consent && noticeKey) {
+      const userAgent = reported(ctx.userAgent, 300);
+      const page = pageOf(ctx.page);
+      try {
+        await saveNotice(consent, noticeKey);
+        consentKey = await recordConsent(phone, {
+          type: "opt_in",
+          method: "sign_in_form",
+          notice: noticeKey,
+          version: consent.version,
+          ip,
+          ...(userAgent && { userAgent }),
+          ...(page && { page }),
+          ...who,
+        });
+      } catch (e) {
+        await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S); // no text after all
+        throw e;
+      }
+      log("signin.consent_recorded", { phone: maskPhone(phone), version: consent.version });
+    }
     try {
-      await codes.send(phone, signal);
+      const sent = await codes.send(phone, signal);
       log("signin.code_sent", { phone: maskPhone(phone) });
+      const ref = sent && typeof sent.ref === "string" ? sent.ref.slice(0, 100) : undefined;
+      if (consentKey && ref) {
+        // Links the record to the provider's own log of the send. The text has gone, so a failure here only logs.
+        await store.update(`CONSENT#${phone}`, consentKey, { providerRef: ref }).catch((e) => {
+          log("signin.consent_ref_failed", { phone: maskPhone(phone), detail: String((e as Error).message) });
+        });
+      }
     } catch (e) {
       const known = e instanceof CodeProviderError;
       log("signin.send_failed", { phone: maskPhone(phone), reason: known ? e.reason : "error", detail: String((e as Error).message) });
       if (counted && known && e.notSent) await store.add("RATE", day, "n", -1, sec() + 2 * DAY_S);
+      if (counted && known && e.reason === "opted_out") {
+        // The provider refused because the recipient unsubscribed: keep that too. The answer stays the same either way.
+        await recordConsent(phone, { type: "opt_out", method: "provider_refused", detail: String(e.message).slice(0, 200), ...who }).then(
+          () => log("signin.opted_out", { phone: maskPhone(phone) }),
+          (err) => log("signin.opt_out_failed", { phone: maskPhone(phone), detail: String((err as Error).message) }),
+        );
+      }
     }
     return { ok: true }; // the same as for a stranger, whatever the provider said
   }

@@ -5,6 +5,7 @@ export { CodeProviderError, type CodeProvider, fixedCode, twilioVerify, type Twi
 export {
   ADMIN_ROLE,
   type CheckResult,
+  type ConsentNotice,
   createDoorman,
   type Doorman,
   DoormanError,
@@ -20,6 +21,7 @@ export {
   type RoleMap,
   type Session,
   type SessionTimes,
+  type SignInContext,
   type SignInError,
   type SignInWithResult,
   type StartResult,
