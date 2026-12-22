@@ -142,6 +142,9 @@ function SignIn({ onSignedIn }) {
 `useTeam(client)` gives an owner's team screen its list and the add, update, remove, sign-out-everywhere,
 link/unlink-identity and approve-pairing calls. `useRoles(client)` does the same for a roles screen (managed roles).
 
+When someone changes their own name, pass the result to `setPrincipal` so the screen shows it:
+`setPrincipal(await client.updateMe({ name }))`.
+
 ## Roles and permissions
 
 - An app's roles map role names to permission strings. `"*"` means every permission.
@@ -150,7 +153,15 @@ link/unlink-identity and approve-pairing calls. `useRoles(client)` does the same
   sign in, and the number can be added again as an ordinary member.
 - **`doorman.team`** lets someone see the team, add and change people, and pair devices.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
-  can change or remove themselves, an admin, or anyone with permissions they don't have.
+  can change their own roles or remove themselves, and nobody can change or remove someone else who is an admin or
+  has permissions they don't have.
+- **Your own name is yours.** Every person, admins included, can change their own name:
+  `updateProfile(principal, { name })`, `PATCH /me` or `client.updateMe({ name })`. An admin starts as "Admin"
+  ("Admin 2" if that's taken). Test principals and devices keep the name they were given.
+- **Names are unique,** so it's clear who did what. No two people, devices or test principals share one, ignoring
+  case and extra spaces: a taken name is refused with `conflict` (HTTP 409). Names are 1 to 60 printable ASCII
+  characters, so accented letters and emoji are refused (`invalid`, 400). A removed member's name can be used again;
+  a removed admin's stays taken, in case their number returns to `admins`.
 
 ## Checking permissions
 
@@ -309,6 +320,7 @@ With `testSignIn`:
 - `fixedCode(code)` accepts your chosen code (6–10 digits) for every number on the team and sends nothing.
 - `createTestPrincipal({ name, roles })` returns an API key (`doorman_test_…`) once, for test runners. Send it as
   `Authorization: Bearer <key>`. Keys are stored hashed and revoked by removing the principal.
+  Names are unique, so against a table that persists between runs, remove the principal or vary its name.
 - `doormanHono` accepts `devOrigins` (e.g. `http://localhost:5173`) and `secureCookie: false` for plain http.
 
 Without it, all of these are refused.
@@ -329,13 +341,17 @@ time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
 `signin.failed`, `signin.consent_recorded`, `signin.opted_out`, `team.changed`, `role.changed`, …) with phone
 numbers masked.
 
-**Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
-`team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
-`team.identity_unlinked`, `team.device_paired`, `role.created`, `role.changed` (with the permissions `from` and to) and
-`role.deleted` (with what the role held). doorman doesn't store them: they go wherever the `log` option sends them,
-by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep them as long as
-your audit needs, for example by setting the function's log retention or sending these events to a log of their
-own.
+**Audit trail.** Every team and role change is an event saying what changed and, when a member made it, who (`by`):
+`team.added`, `team.changed` (with the roles `from` and to, and for a new name `fromName` and `name`), `team.removed`,
+`team.signed_out`, `team.identity_linked`, `team.identity_unlinked`, `team.device_paired`, `role.created`,
+`role.changed` (with the permissions `from` and to) and `role.deleted` (with what the role held). Someone changing
+their own name is `profile.changed`, with the same `by`, `fromName` and `name`. The events for adding, pairing and
+removing include the `name`, so an ID in an older event can be traced to someone who has since left. Three events have
+no `by`: `team.admin_added` (a configured admin's first sign-in), `team.admin_removed` (their number left `admins`;
+logged on the next request) and `team.test_created`. doorman doesn't store them: they go wherever the `log` option
+sends them, by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep the
+events as long as your audit needs, for example by setting the function's log retention or sending these events to a
+log of their own.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 

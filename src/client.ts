@@ -49,6 +49,8 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
         throw e;
       }
     },
+    /** Changes your own name (people only). Returns the signed-in principal as `me()` does. */
+    updateMe: async (input: { name: string }) => (await call<{ principal: SignedIn }>("PATCH", "/me", input)).principal,
     /** `consentVersion`: the version of the consent notice the screen shows (required when the app sets `consent`). */
     start: (phone: string, opts: { consentVersion?: string } = {}) =>
       call<{ ok: true }>("POST", "/start", { phone, consentVersion: opts.consentVersion }),

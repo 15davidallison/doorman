@@ -178,6 +178,10 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
   routes.use("*", authenticate);
 
   routes.get("/me", requireSignedIn, (c) => c.json({ principal: publicPrincipal(c.get("principal") as Principal) }));
+  routes.patch("/me", requireSignedIn, async (c) => {
+    const b = await body(c);
+    return c.json({ principal: publicPrincipal(await d.updateProfile(c.get("principal"), { name: str(b.name) })) });
+  });
 
   routes.get("/team", async (c) => c.json({ team: await d.listTeam(c.get("principal")) }));
   routes.post("/team", async (c) => {

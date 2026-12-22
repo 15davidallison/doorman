@@ -71,6 +71,19 @@ describe("hono routes", () => {
     assert.equal((await a.call("GET", "/api/menu")).body.who, null);
   });
 
+  test("PATCH /me changes your own name, same-origin and signed in only", async () => {
+    const a = app();
+    assert.equal((await a.call("PATCH", "/api/auth/me", { name: "Dana" })).status, 401);
+    await a.signIn(ADMIN);
+    assert.equal((await a.call("PATCH", "/api/auth/me", { name: "Dana" }, { origin: "https://evil.example" })).status, 403);
+    const r = await a.call("PATCH", "/api/auth/me", { name: "Dana" });
+    assert.equal(r.status, 200);
+    assert.equal((r.body.principal as { name: string }).name, "Dana");
+    assert.ok(!JSON.stringify(r.body).includes("5550100"), "no phone number in the response");
+    assert.equal((await a.call("GET", "/api/menu")).body.who, "Dana");
+    assert.equal((await a.call("PATCH", "/api/auth/me", { name: "" })).status, 400);
+  });
+
   test("refuses state-changing calls from other origins", async () => {
     const a = app();
     const r = await a.call("POST", "/api/auth/start", { phone: ADMIN, consentVersion: CONSENT.version }, { origin: "https://evil.example" });

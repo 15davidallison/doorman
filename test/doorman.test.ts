@@ -188,6 +188,51 @@ describe("team", () => {
     assert.equal(team.find((m) => m.name === "Sam Staff")?.phone, "…0102");
   });
 
+  test("people change their own name, admins included, and keep their roles", async () => {
+    const t = await withOwnerAndStaff();
+    const admin = await t.d.updateProfile(t.admin, { name: "  Dana Admin " });
+    assert.equal(admin.name, "Dana Admin");
+    assert.deepEqual(admin.roles, ["admin"]);
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    assert.equal((await t.d.updateProfile(staff, { name: "Sam" })).name, "Sam");
+    assert.deepEqual(
+      (await t.d.listTeam(t.admin)).map((m) => m.name),
+      ["Dana Admin", "Olive Owner", "Sam"],
+    );
+    assert.deepEqual(
+      t.events.filter((e) => e.event === "profile.changed").map((e) => e.data),
+      [
+        { by: t.admin.id, principal: t.admin.id, fromName: "Admin", name: "Dana Admin" },
+        { by: staff.id, principal: staff.id, fromName: "Sam Staff", name: "Sam" },
+      ],
+    );
+    // Signing in again keeps the name.
+    assert.equal((await signIn(t.d, ADMIN, t.tick)).principal.name, "Dana Admin");
+  });
+
+  test("a profile name is checked like a member's, and only people have one to change", async () => {
+    const t = await withOwnerAndStaff();
+    for (const name of ["", "   ", "x".repeat(61), "a\nb", "Jos\u00e9", "Sam\u200b", "\u0405am", "Sam\u202enimda", "\u{1f600}"]) {
+      await assert.rejects(t.d.updateProfile(t.admin, { name }), { code: "invalid" });
+    }
+    await assert.rejects(t.d.updateProfile(null, { name: "X" }), { code: "forbidden" });
+    const { principal } = await t.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
+    await assert.rejects(t.d.updateProfile(principal, { name: "Root" }), { code: "forbidden" });
+    const pair = await t.d.startPairing(IP);
+    await t.d.approvePairing(t.admin, pair.code, { name: "Tablet", roles: ["tablet"] });
+    const device = await t.d.pairingStatus(pair.code, pair.token);
+    assert.ok(device.status === "approved");
+    await assert.rejects(t.d.updateProfile(device.principal, { name: "Root" }), { code: "forbidden" });
+  });
+
+  test("a removed admin can't change their name, even with a principal loaded before the removal", async () => {
+    const t = await withOwnerAndStaff();
+    const later = setup({ store: t.store, admins: [], now: () => t.clock.now });
+    await assert.rejects(later.d.updateProfile(t.admin, { name: "Dana" }), { code: "not_found" });
+    assert.equal((await t.store.get("PRINCIPAL", t.admin.id))?.name, "Admin");
+    assert.equal(later.events.filter((e) => e.event === "profile.changed").length, 0);
+  });
+
   test("staff can't see or manage the team", async () => {
     const t = await withOwnerAndStaff();
     const staff = (await signIn(t.d, STAFF, t.tick)).principal;
