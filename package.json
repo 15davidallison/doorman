@@ -1,6 +1,6 @@
 {
   "name": "@opinionatedsoftware/doorman",
-  "version": "0.4.0",
+  "version": "0.3.1",
   "description": "Phone sign-in, roles and team management for SST web apps, deployed inside each app",
   "license": "MIT",
   "type": "module",

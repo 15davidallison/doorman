@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.4.0 (2026-12-21)
+## v0.3.1 (2026-12-21)
 
 People can change their own name, and names are now unique, so it's clear who did what. Table schema version 4 adds
 items and rewrites nothing (`docs/schema.md`).

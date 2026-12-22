@@ -60,7 +60,7 @@ Times other than `expires` are epoch milliseconds.
 
 ## Version history
 
-- **4** (v0.4.0): adds `NAME`. Nothing is rewritten: names saved by earlier releases stay as they are, even if two are
+- **4** (v0.3.1): adds `NAME`. Nothing is rewritten: names saved by earlier releases stay as they are, even if two are
   the same or they aren't ASCII, until someone changes them. Earlier releases ignore the new items, so a rollback
   keeps working (it then doesn't check that names are unique).
 - **3** (v0.3.0): adds `CONSENT#<E.164>` and `CONSENT_NOTICE`. Nothing is rewritten, and nothing earlier releases
