@@ -1,13 +1,24 @@
 # Changelog
 
-## v0.3.1 (2026-12-21)
+## v0.4.0 (2026-12-21)
 
+People can change their own name, and names are now unique, so it's clear who did what. Table schema version 4 adds
+items and rewrites nothing (`docs/schema.md`).
+
+- **Breaking:** names are unique among people, devices and test principals, ignoring case and extra spaces. Adding,
+  pairing or renaming with a taken name fails with `conflict` (HTTP 409). `createTestPrincipal` does too, so test
+  runs against a table that persists must remove their principals or vary the names.
+- **Breaking:** names are printable ASCII, 1 to 60 characters. Accented letters, other alphabets and emoji are refused
+  with `invalid`.
+- Names already saved stay as they are until changed, including duplicates and names that aren't ASCII. Changing only
+  someone's roles still works.
 - **Your own name.** People can change their own name, admins included: `updateProfile(actor, { name })`, the
   `PATCH /me` route (same-origin, signed in) and `client.updateMe({ name })`, which returns the signed-in principal
-  as `me()` does. Names follow the team's rules (1 to 60 characters, no control characters). Test principals and
-  devices are refused. As before, nobody can change their own roles.
-- New log event: `profile.changed`, with `by` like the other audit events.
-- No schema change; doorman makes the same DynamoDB calls as before.
+  as `me()` does. Test principals and devices are refused. As before, nobody can change their own roles.
+- A configured admin's first sign-in creates "Admin", or "Admin 2" and so on when that's taken.
+- Name changes are logged with the old and new name (`fromName` and `name`): in the new event `profile.changed` for
+  your own, and in `team.changed` for someone else's.
+- If saving a new member's phone or identity fails, the member is removed again, so adding them can be retried.
 
 ## v0.3.0 (2026-12-20)
 

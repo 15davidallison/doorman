@@ -1,4 +1,4 @@
-# Table schema (version 3)
+# Table schema (version 4)
 
 One DynamoDB table per app: partition key `pk` (string), sort key `sk` (string), TTL attribute `expires` (epoch
 seconds). DynamoDB deletes expired items lazily, so doorman also ignores any item whose `expires` has passed.
@@ -8,6 +8,7 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 | `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `identities`? (list of `<provider>:<subject>`), `identitiesRev`? (random, changes with every write of `identities`), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never |
 | `PHONE` | E.164 number | `principalId` | never |
 | `IDENTITY` | `<provider>:<subject>`, e.g. `github:12345` | `principalId` | never |
+| `NAME` | a name being saved, in lower case | `lock` (random) | 1 minute, or when saved |
 | `ROLE` | role name | `permissions` (list), `rev` (random, changes on every write), `createdAt`, `createdBy`?, `updatedAt`?, `updatedBy`? | never |
 | `SESSION` | SHA-256 of the session ID (base64url) | `principalId`, `createdAt`, `seenAt`, `maxAt`? | idle timeout |
 | `KEY` | SHA-256 of a test API key | `principalId`, `createdAt` | never |
@@ -29,6 +30,9 @@ Times other than `expires` are epoch milliseconds.
   `signedOutAt` on every removed admin's principal, so their earlier sessions stay ended if the number returns.
 - Pairing approval and collection are conditional writes (`principalId` must be absent to approve; collecting is a
   conditional delete), so one code yields one device and one session.
+- `NAME` items make names unique within an app. One is held (conditional put) only while a name is checked against
+  every `PRINCIPAL` and saved, so two saves of the same name can't both pass the check. Once saved, the principal's
+  own `name` is what holds it.
 - The `admin` role is never stored: it comes from configuration, so `roles` lists only the app's own roles.
 - `IDENTITY` items work like `PHONE` items: unique per app, written after the principal and deleted before it. The
   `IDENTITY` items decide who signs in; the principal's `identities` list is for display, clean-up and the "only way
@@ -56,6 +60,9 @@ Times other than `expires` are epoch milliseconds.
 
 ## Version history
 
+- **4** (v0.4.0): adds `NAME`. Nothing is rewritten: names saved by earlier releases stay as they are, even if two are
+  the same or they aren't ASCII, until someone changes them. Earlier releases ignore the new items, so a rollback
+  keeps working (it then doesn't check that names are unique).
 - **3** (v0.3.0): adds `CONSENT#<E.164>` and `CONSENT_NOTICE`. Nothing is rewritten, and nothing earlier releases
   read changes, so a rollback keeps working (it then records no consent).
 - **2** (v0.2.0): adds `IDENTITY`, `ROLE`, `PRINCIPAL.identities` and `PRINCIPAL.identitiesRev`; `PRINCIPAL.phone` becomes

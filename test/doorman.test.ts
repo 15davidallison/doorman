@@ -200,10 +200,10 @@ describe("team", () => {
       ["Dana Admin", "Olive Owner", "Sam"],
     );
     assert.deepEqual(
-      t.events.filter((e) => e.event === "profile.changed").map((e) => [e.data.by, e.data.principal]),
+      t.events.filter((e) => e.event === "profile.changed").map((e) => e.data),
       [
-        [t.admin.id, t.admin.id],
-        [staff.id, staff.id],
+        { by: t.admin.id, principal: t.admin.id, fromName: "Admin", name: "Dana Admin" },
+        { by: staff.id, principal: staff.id, fromName: "Sam Staff", name: "Sam" },
       ],
     );
     // Signing in again keeps the name.
@@ -212,7 +212,7 @@ describe("team", () => {
 
   test("a profile name is checked like a member's, and only people have one to change", async () => {
     const t = await withOwnerAndStaff();
-    for (const name of ["", "   ", "x".repeat(61), "a\nb"]) {
+    for (const name of ["", "   ", "x".repeat(61), "a\nb", "Jos\u00e9", "Sam\u200b", "\u0405am", "Sam\u202enimda", "\u{1f600}"]) {
       await assert.rejects(t.d.updateProfile(t.admin, { name }), { code: "invalid" });
     }
     await assert.rejects(t.d.updateProfile(null, { name: "X" }), { code: "forbidden" });

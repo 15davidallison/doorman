@@ -156,8 +156,12 @@ When someone changes their own name, pass the result to `setPrincipal` so the sc
   can change their own roles or remove themselves, and nobody can change or remove someone else who is an admin or
   has permissions they don't have.
 - **Your own name is yours.** Every person, admins included, can change their own name:
-  `updateProfile(principal, { name })`, `PATCH /me` or `client.updateMe({ name })`. An admin starts as "Admin".
-  Test principals and devices keep the name they were given.
+  `updateProfile(principal, { name })`, `PATCH /me` or `client.updateMe({ name })`. An admin starts as "Admin"
+  ("Admin 2" if that's taken). Test principals and devices keep the name they were given.
+- **Names are unique,** so it's clear who did what. No two people, devices or test principals share one, ignoring
+  case and extra spaces: a taken name is refused with `conflict` (HTTP 409). Names are 1 to 60 printable ASCII
+  characters, so accented letters and emoji are refused (`invalid`, 400). A removed member's name can be used again;
+  a removed admin's stays taken, in case their number returns to `admins`.
 
 ## Checking permissions
 
@@ -316,6 +320,7 @@ With `testSignIn`:
 - `fixedCode(code)` accepts your chosen code (6–10 digits) for every number on the team and sends nothing.
 - `createTestPrincipal({ name, roles })` returns an API key (`doorman_test_…`) once, for test runners. Send it as
   `Authorization: Bearer <key>`. Keys are stored hashed and revoked by removing the principal.
+  Names are unique, so against a table that persists between runs, remove the principal or vary its name.
 - `doormanHono` accepts `devOrigins` (e.g. `http://localhost:5173`) and `secureCookie: false` for plain http.
 
 Without it, all of these are refused.
@@ -337,12 +342,13 @@ time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
 numbers masked.
 
 **Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
-`team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
-`team.identity_unlinked`, `team.device_paired`, `role.created`, `role.changed` (with the permissions `from` and to)
-and `role.deleted` (with what the role held). Someone changing their own name is `profile.changed`, also with `by`.
-doorman doesn't store them: they go wherever the `log` option sends them, by default one JSON line on stdout, which on
-Lambda means the function's CloudWatch log group. Keep them as long as your audit needs, for example by setting the
-function's log retention or sending these events to a log of their own.
+`team.changed` (with the roles `from` and to, and for a new name `fromName` and `name`), `team.removed`,
+`team.signed_out`, `team.identity_linked`, `team.identity_unlinked`, `team.device_paired`, `role.created`,
+`role.changed` (with the permissions `from` and to) and `role.deleted` (with what the role held). Someone changing
+their own name is `profile.changed`, with the same `by`, `fromName` and `name`. doorman doesn't store them: they go
+wherever the `log` option sends them, by default one JSON line on stdout, which on Lambda means the function's
+CloudWatch log group. Keep the events as long as your audit needs, for example by setting the function's log retention
+or sending these events to a log of their own.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 

@@ -183,6 +183,8 @@ const own = (o: object, k: string) => Object.hasOwn(o, k);
 
 const TEST_KEY_PREFIX = "doorman_test_";
 const PAIR_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O, 1/I/L
+/** How long a name stays reserved if the process dies while saving it. Far longer than the writes take. */
+const NAME_LOCK_S = 60;
 const PAIR_TTL_S = 600;
 const RENEW_EVERY_MS = 3600_000; // write a session's last use at most hourly
 const DAY_S = 86400;
@@ -256,13 +258,20 @@ const pageOf = (v: unknown) => {
 const sha = (s: string) => createHash("sha256").update(s).digest("base64url");
 const token = () => randomBytes(32).toString("base64url");
 
-const cleanName = (input: unknown): string | undefined => {
-  if (typeof input !== "string") return undefined;
-  const n = input.trim();
-  return n.length >= 1 && n.length <= 60 && ![...n].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
-    ? n
-    : undefined;
-};
+/**
+ * A name, trimmed and with runs of spaces collapsed. Printable ASCII only, so a name can't imitate another with
+ * invisible characters or look-alike letters from another alphabet.
+ */
+function checkName(input: unknown): string {
+  const name = typeof input === "string" ? input.trim().replace(/ +/g, " ") : "";
+  if (!/^[\x20-\x7e]{1,60}$/.test(name)) {
+    throw new DoormanError("invalid", "name must be 1-60 characters: unaccented letters, digits, spaces and punctuation");
+  }
+  return name;
+}
+
+/** What makes two names the same: "Sam  Lee" and "sam lee" are one name. */
+const nameKey = (name: unknown) => String(name ?? "").trim().replace(/ +/g, " ").toLowerCase();
 
 /** What a browser may see about the signed-in principal: no phone number. */
 export const publicPrincipal = (p: Principal) => ({
@@ -454,12 +463,48 @@ export function createDoorman(opts: DoormanOptions) {
   const unlink = (pk: "PHONE" | "IDENTITY", key: string, id: string) =>
     store.delete(pk, key, { equals: { field: "principalId", value: id } });
 
+  /**
+   * Runs `save`, which writes `name` to principal `id`, only if no other principal has that name. The `NAME` item
+   * reserves it meanwhile, so of two saves at once only one goes ahead; after that the saved principal itself holds
+   * the name. A removed admin's name stays taken, as they return with it if their number does, except for a
+   * principal with the same `phone`.
+   */
+  async function withName<T>(name: string, { id, phone }: { id: string; phone?: string }, save: () => Promise<T>): Promise<T> {
+    const taken = () => new DoormanError("conflict", "that name is already on the team");
+    const key = nameKey(name);
+    const lock = token();
+    if (!(await store.put({ pk: "NAME", sk: key, lock, expires: sec() + NAME_LOCK_S }, { ifAbsent: true }))) throw taken();
+    try {
+      const sameHolder = (i: Item) => i.sk === id || (phone !== undefined && i.phone === phone && revokedAdmin(i));
+      if ((await store.query("PRINCIPAL")).some((i) => nameKey(i.name) === key && !sameHolder(i))) throw taken();
+      return await save();
+    } finally {
+      // If this fails the reservation expires by itself, so it mustn't fail a save that worked.
+      await store.delete("NAME", key, { equals: { field: "lock", value: lock } }).catch(() => undefined);
+    }
+  }
+
+  /** Saves a configured admin's principal as "Admin", or "Admin 2" and so on when that's taken. */
+  async function saveNewAdmin(id: string, phone: string) {
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? "Admin" : `Admin ${n}`;
+      try {
+        await withName(name, { id, phone }, () =>
+          store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name, phone, roles: [], viaAdmins: true, createdAt: now() }),
+        );
+        return;
+      } catch (e) {
+        if (!(e instanceof DoormanError && e.code === "conflict")) throw e;
+      }
+    }
+  }
+
   async function principalForPhone(phone: string): Promise<Principal | undefined> {
     const found = await lookupPhone(phone);
     if (found || !admins.has(phone)) return found;
     // A configured admin signing in for the first time: give them a principal to hang sessions on.
     const id = randomUUID();
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "person", name: "Admin", phone, roles: [], viaAdmins: true, createdAt: now() });
+    await saveNewAdmin(id, phone);
     if (!(await linkPhone(phone, id))) {
       await store.delete("PRINCIPAL", id); // a concurrent sign-in linked first: use theirs
       return lookupPhone(phone);
@@ -784,16 +829,17 @@ export function createDoorman(opts: DoormanOptions) {
    */
   async function createTestPrincipal(input: { name: string; roles: string[] }) {
     if (!testSignIn) throw new DoormanError("forbidden", "test principals need testSignIn: true");
-    const name = cleanName(input.name);
-    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const name = checkName(input.name);
     const rm = await currentRoles();
     for (const r of input.roles) {
       if (!own(rm, r) || r === ADMIN_ROLE) throw new DoormanError("invalid", `unknown role: ${r}`);
     }
     const id = randomUUID();
     const key = TEST_KEY_PREFIX + token();
-    await store.put({ pk: "KEY", sk: sha(key), principalId: id, createdAt: now() });
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "test", name, roles: [...new Set(input.roles)].sort(), keyHash: sha(key), createdAt: now() });
+    await withName(name, { id }, async () => {
+      await store.put({ pk: "KEY", sk: sha(key), principalId: id, createdAt: now() });
+      await store.put({ pk: "PRINCIPAL", sk: id, kind: "test", name, roles: [...new Set(input.roles)].sort(), keyHash: sha(key), createdAt: now() });
+    });
     log("team.test_created", { principal: id });
     return { principal: (await loadPrincipal(id))?.principal as Principal, key };
   }
@@ -830,36 +876,39 @@ export function createDoorman(opts: DoormanOptions) {
     if (identities.some((i) => !parseIdentity(i))) throw new DoormanError("invalid", "not a valid identity");
     if (identities.length > MAX_IDENTITIES) throw new DoormanError("invalid", `at most ${MAX_IDENTITIES} identities`);
     if (!phone && identities.length === 0) throw new DoormanError("invalid", "a phone number or an identity is needed");
-    const name = cleanName(input.name);
-    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const name = checkName(input.name);
     const rm = await currentRoles();
     const rs = grantable(actor, input.roles, rm);
     if (phone && admins.has(phone)) throw new DoormanError("conflict", "that number is already on the team");
     const id = randomUUID();
-    await store.put({
-      pk: "PRINCIPAL",
-      sk: id,
-      kind: "person",
-      name,
-      ...(phone && { phone }),
-      ...(identities.length > 0 && { identities: identities.sort() }),
-      roles: rs,
-      createdAt: now(),
-      createdBy: actor.id,
-    });
-    // Principal first, then its links; undo them all if any is taken.
+    await withName(name, { id, phone }, () =>
+      store.put({
+        pk: "PRINCIPAL",
+        sk: id,
+        kind: "person",
+        name,
+        ...(phone && { phone }),
+        ...(identities.length > 0 && { identities: identities.sort() }),
+        roles: rs,
+        createdAt: now(),
+        createdBy: actor.id,
+      }),
+    );
+    // Principal first, then its links; undo them all if any is taken or fails, so the name is free for a retry.
     const links: ["PHONE" | "IDENTITY", string][] = [
       ...(phone ? [["PHONE", phone] as ["PHONE", string]] : []),
       ...identities.map((i) => ["IDENTITY", i] as ["IDENTITY", string]),
     ];
-    const made: typeof links = [];
-    for (const [pk, key] of links) {
-      if (!(await link(pk, key, id))) {
-        for (const [mpk, mkey] of made) await unlink(mpk, mkey, id);
-        await store.delete("PRINCIPAL", id);
-        throw new DoormanError("conflict", pk === "PHONE" ? "that number is already on the team" : "that identity is already on the team");
+    try {
+      for (const [pk, key] of links) {
+        if (!(await link(pk, key, id))) {
+          throw new DoormanError("conflict", pk === "PHONE" ? "that number is already on the team" : "that identity is already on the team");
+        }
       }
-      made.push([pk, key]);
+    } catch (e) {
+      await Promise.allSettled(links.map(([pk, key]) => unlink(pk, key, id))); // only links to this principal
+      await store.delete("PRINCIPAL", id).catch(() => undefined); // report the first error, not this one
+      throw e;
     }
     log("team.added", { by: actor.id, principal: id, roles: rs, providers: identities.map(providerOf) });
     return member(actor, (await loadPrincipal(id, rm))?.principal as Principal);
@@ -869,18 +918,24 @@ export function createDoorman(opts: DoormanOptions) {
     requireTeam(actor);
     const rm = await currentRoles();
     const { item: before } = await editableTarget(actor, id, rm);
-    const fields: Record<string, unknown> = {};
-    if (input.name !== undefined) {
-      const name = cleanName(input.name);
-      if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
-      fields.name = name;
+    if (input.name === undefined && input.roles === undefined) {
+      throw new DoormanError("invalid", "nothing to change: send name or roles");
     }
+    const fields: Record<string, unknown> = {};
+    // A form may send the current name along with new roles. Leave it alone: it may predate the rules for names, and
+    // writing it back could undo a rename made meanwhile.
+    const renamed = input.name !== undefined && input.name !== before.name;
+    if (renamed) fields.name = checkName(input.name);
     if (input.roles !== undefined) fields.roles = grantable(actor, input.roles, rm);
-    if (Object.keys(fields).length === 0) throw new DoormanError("invalid", "nothing to change: send name or roles");
-    if (!(await store.update("PRINCIPAL", id, fields))) throw new DoormanError("not_found", "no such member");
+    if (Object.keys(fields).length === 0) return member(actor, toPrincipal(before, rm));
+    const save = () => store.update("PRINCIPAL", id, fields);
+    const phone = typeof before.phone === "string" ? before.phone : undefined;
+    const saved = renamed ? await withName(String(fields.name), { id, phone }, save) : await save();
+    if (!saved) throw new DoormanError("not_found", "no such member");
     log("team.changed", {
       by: actor.id,
       principal: id,
+      ...(renamed && { fromName: before.name, name: fields.name }),
       ...(fields.roles !== undefined && { from: strings(before.roles), roles: fields.roles }),
     });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
@@ -892,13 +947,14 @@ export function createDoorman(opts: DoormanOptions) {
    */
   async function updateProfile(actor: Principal | null | undefined, input: { name: string }): Promise<Principal> {
     if (actor?.kind !== "person") throw new DoormanError("forbidden", "not allowed");
-    const name = cleanName(input.name);
-    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const name = checkName(input.name);
     // `actor` may be out of date: a removed admin's item still exists, but only loadPrincipal knows they're gone.
     const gone = () => new DoormanError("not_found", "no such member");
-    if (!(await loadPrincipal(actor.id))) throw gone();
-    if (!(await store.update("PRINCIPAL", actor.id, { name }))) throw gone();
-    log("profile.changed", { by: actor.id, principal: actor.id });
+    const before = (await loadPrincipal(actor.id))?.principal;
+    if (!before) throw gone();
+    if (name === before.name) return before;
+    if (!(await withName(name, before, () => store.update("PRINCIPAL", actor.id, { name })))) throw gone();
+    log("profile.changed", { by: actor.id, principal: actor.id, fromName: before.name, name });
     const after = await loadPrincipal(actor.id);
     if (!after) throw gone();
     return after.principal;
@@ -1101,14 +1157,15 @@ export function createDoorman(opts: DoormanOptions) {
 
   async function approvePairing(actor: Principal | null | undefined, code: string, input: { name: string; roles: string[] }) {
     requireTeam(actor);
-    const name = cleanName(input.name);
-    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    const name = checkName(input.name);
     const rs = grantable(actor, input.roles, await currentRoles());
     const key = pairKey(String(code));
     const pending = await store.get("PAIR", key);
     if (!pending || pending.principalId) throw new DoormanError("not_found", "that code has expired");
     const id = randomUUID();
-    await store.put({ pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id });
+    await withName(name, { id }, () =>
+      store.put({ pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id }),
+    );
     // Only the first approval wins; a second manager approving at the same moment gets "expired" and leaves nothing.
     if (!(await store.update("PAIR", key, { principalId: id }, { lacks: "principalId" }))) {
       await store.delete("PRINCIPAL", id);
