@@ -887,6 +887,19 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   /**
+   * Changes your own name. Only people (not test principals or devices); admins included, since nobody else can
+   * change them. The one thing anyone may change about themselves: roles stay with whoever can grant them.
+   */
+  async function updateProfile(actor: Principal | null | undefined, input: { name: string }): Promise<Principal> {
+    if (actor?.kind !== "person") throw new DoormanError("forbidden", "not allowed");
+    const name = cleanName(input.name);
+    if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
+    if (!(await store.update("PRINCIPAL", actor.id, { name }))) throw new DoormanError("not_found", "no such member");
+    log("profile.changed", { principal: actor.id });
+    return (await loadPrincipal(actor.id))?.principal as Principal;
+  }
+
+  /**
    * Unlinks an identity: from yourself, or from a member you can change. Refused when it's their only way to sign
    * in (no phone and no other identity): remove the member instead. Signs them out everywhere, as sessions don't
    * record which identity started them.
@@ -1124,6 +1137,7 @@ export function createDoorman(opts: DoormanOptions) {
     listTeam,
     addPerson,
     updateMember,
+    updateProfile,
     removeMember,
     signOutEverywhere,
     startPairing,

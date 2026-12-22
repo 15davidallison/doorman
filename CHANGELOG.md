@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.1 (2026-12-21)
+
+- **Your own name.** People can change their own name, admins included: `updateProfile(actor, { name })`, the
+  `PATCH /me` route (same-origin, signed in) and `client.updateMe({ name })`, which returns the signed-in principal
+  as `me()` does. Names follow the team's rules (1 to 60 characters, no control characters). Test principals and
+  devices are refused. Roles and everything else about yourself stay out of reach, as before.
+- New log event: `profile.changed`.
+- No schema change; doorman makes the same DynamoDB calls as before.
+
 ## v0.3.0 (2026-12-20)
 
 **Consent records.** Twilio's Verify policy asks senders to get consent before texting a code, and to keep evidence

@@ -151,6 +151,9 @@ link/unlink-identity and approve-pairing calls. `useRoles(client)` does the same
 - **`doorman.team`** lets someone see the team, add and change people, and pair devices.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
   can change or remove themselves, an admin, or anyone with permissions they don't have.
+- **Your own name is yours.** Every person, admins included, can change their own name and nothing else about
+  themselves: `updateProfile(principal, { name })`, `PATCH /me`, `client.updateMe({ name })`. An admin starts as
+  "Admin". Test principals and devices keep the name they were given.
 
 ## Checking permissions
 
@@ -331,7 +334,7 @@ numbers masked.
 
 **Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
 `team.changed` (with the roles `from` and to), `team.removed`, `team.signed_out`, `team.identity_linked`,
-`team.identity_unlinked`, `team.device_paired`, `role.created`, `role.changed` (with the permissions `from` and to) and
+`team.identity_unlinked`, `team.device_paired`, `profile.changed` (someone changed their own name), `role.created`, `role.changed` (with the permissions `from` and to) and
 `role.deleted` (with what the role held). doorman doesn't store them: they go wherever the `log` option sends them,
 by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep them as long as
 your audit needs, for example by setting the function's log retention or sending these events to a log of their
