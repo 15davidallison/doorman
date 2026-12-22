@@ -151,7 +151,9 @@ When someone changes their own name, pass the result to `setPrincipal` so the sc
 - **`admin` is built in** and grants everything. It can't be granted through the API: admins are the phone numbers
   in the `admins` option. Removing a number from configuration revokes it completely: its sessions end, it can't
   sign in, and the number can be added again as an ordinary member.
-- **`doorman.team`** lets someone see the team, add and change people, and pair devices.
+- **`doorman.team`** lets someone see the team, add and change people, and pair, rename and remove devices.
+- **`doorman.pair`** lets someone pair devices and nothing else, so an app can give pairing to any role, e.g.
+  `staff: ["doorman.pair", "orders.view"]`. `doorman.team` includes it. A device gets only roles its pairer could grant.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
   can change their own roles or remove themselves, and nobody can change or remove someone else who is an admin or
   has permissions they don't have.
@@ -225,11 +227,11 @@ const doorman = createDoorman({
 - **The roles in code stay authoritative.** They're listed as `source: "code"`, can't be changed or deleted at run time,
   and their names can't be reused. A deploy changes them. Roles people create at run time are `source: "table"` and live
   in the table. If a later deploy adds a code role with the same name as a table role, the code role wins.
-- A role may hold only catalog permissions, or `"*"`. `doorman.team`, `doorman.roles.view` and `doorman.roles.edit`
-  are always in the catalog. **Taking a permission out of the catalog revokes it** from every role.
+- A role may hold only catalog permissions, or `"*"`. `doorman.team`, `doorman.pair`, `doorman.roles.view` and
+  `doorman.roles.edit` are always in the catalog. **Taking a permission out of the catalog revokes it** from every role.
 - **Two permissions govern roles:**
-  - **`doorman.roles.view`**: see the roles, their member counts and the catalog (`GET /roles`). `doorman.team` may
-    list them too, so a team screen can offer roles to grant.
+  - **`doorman.roles.view`**: see the roles, their member counts and the catalog (`GET /roles`). `doorman.team`
+    and `doorman.pair` may list them too, so team and pairing screens can offer roles to grant.
   - **`doorman.roles.edit`**: create, change and delete run-time roles (`POST /roles`, `PATCH /roles/:name`,
     `DELETE /roles/:name`) with **any** catalog permission, whatever the editor holds. It's a delegation of trust,
     like an admin's: an editor can widen a role they hold, or narrow a role held by someone senior to them. Give it
@@ -294,8 +296,9 @@ Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOn
 
 1. The device calls `POST /pair` and shows the code (e.g. `K7RM-2QXD`, valid 10 minutes). A private token goes into
    an `HttpOnly` cookie on the device.
-2. A signed-in member with `doorman.team` enters the code and picks the device's name and roles
-   (`POST /pair/:code/approve`).
+2. A signed-in member with `doorman.pair` (or `doorman.team`) enters the code and picks the device's name and roles
+   (`POST /pair/:code/approve`). A screen for people without `doorman.team` calls `client.pair.approve` directly:
+   `useTeam` loads the team list, which they can't see.
 3. The device polls `GET /pair/:code`. Once approved, it gets its own session. The code works once, and only with
    the device's token.
 

@@ -5,8 +5,8 @@ import { ADMIN, CONSENT, IP, OWNER, ROLES, recordingProvider, STAFF, START, STRA
 
 const DAY = 86400_000;
 
-async function withOwnerAndStaff() {
-  const t = setup();
+async function withOwnerAndStaff(over: Parameters<typeof setup>[0] = {}) {
+  const t = setup(over);
   const admin = (await signIn(t.d, ADMIN, t.tick)).principal;
   const owner = await t.d.addPerson(admin, { phone: OWNER, name: "Olive Owner", roles: ["owner"] });
   const staff = await t.d.addPerson(admin, { phone: STAFF, name: "Sam Staff", roles: ["staff"] });
@@ -309,7 +309,35 @@ describe("device pairing", () => {
     await assert.rejects(t.d.approvePairing(t.admin, pair.code, { name: "Tablet", roles: ["tablet"] }), { code: "not_found" });
   });
 
-  test("staff can't pair devices", async () => {
+  test("doorman.pair lets any role pair devices, and nothing else on the team", async () => {
+    const roles = { ...ROLES, staff: ["doorman.pair", "hot.press"] };
+    const t = await withOwnerAndStaff({ roles });
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    const pair = await t.d.startPairing(IP);
+    // Only with roles they could grant.
+    await assert.rejects(t.d.approvePairing(staff, pair.code, { name: "Tablet", roles: ["owner"] }), { code: "forbidden" });
+    const device = await t.d.approvePairing(staff, pair.code, { name: "Tablet", roles: ["tablet"] });
+    assert.equal((await t.d.pairingStatus(pair.code, pair.token)).status, "approved");
+    const no = { code: "forbidden" };
+    await assert.rejects(t.d.listTeam(staff), no);
+    await assert.rejects(t.d.addPerson(staff, { phone: STRANGER, name: "New", roles: ["tablet"] }), no);
+    await assert.rejects(t.d.updateMember(staff, device.id, { name: "Mine" }), no);
+    await assert.rejects(t.d.signOutEverywhere(staff, device.id), no);
+    await assert.rejects(t.d.removeMember(staff, device.id), no);
+  });
+
+  test("doorman.team includes doorman.pair, so its holders can grant a role that pairs", async () => {
+    const roles = { ...ROLES, staff: ["doorman.pair", "hot.press"] };
+    const t = await withOwnerAndStaff({ roles });
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    assert.ok(!ROLES.owner.includes("doorman.pair"));
+    assert.ok(t.d.can(owner, "doorman.pair"));
+    const staff = (await t.d.listTeam(owner)).find((m) => m.roles.includes("staff"));
+    assert.ok(staff?.editable, "a role that pairs doesn't outrank the team's manager");
+    await t.d.addPerson(owner, { phone: STRANGER, name: "New", roles: ["staff"] });
+  });
+
+  test("staff without doorman.pair can't pair devices", async () => {
     const t = await withOwnerAndStaff();
     const staff = (await signIn(t.d, STAFF, t.tick)).principal;
     const pair = await t.d.startPairing(IP);

@@ -112,7 +112,8 @@ export interface DoormanOptions {
   /**
    * The permission catalog. Setting it turns on **managed roles**: roles live in the table and people with
    * `doorman.roles.edit` create, change and delete them. Roles may then hold only catalog permissions (or "*").
-   * `doorman.team`, `doorman.roles.view` and `doorman.roles.edit` are added if missing. Leave it out to keep fixed roles in code.
+   * doorman's own (`doorman.team`, `doorman.pair`, `doorman.roles.view`, `doorman.roles.edit`) are added if missing.
+   * Leave it out to keep fixed roles in code.
    */
   permissions?: PermissionCatalog;
   /** Phone numbers that are always admins, from configuration (not the table). Remove one to revoke it. */
@@ -156,8 +157,10 @@ export class DoormanError extends Error {
   }
 }
 
-/** The permission that lets someone see and manage the team and pair devices. */
+/** The permission that lets someone see and manage the team, devices included. It includes `doorman.pair`. */
 export const TEAM_PERMISSION = "doorman.team";
+/** The permission that lets someone pair devices, with roles they could grant, without managing the team. */
+export const PAIR_PERMISSION = "doorman.pair";
 /** The permission that lets someone see the roles and the permission catalog (managed roles only). */
 export const ROLES_VIEW_PERMISSION = "doorman.roles.view";
 /**
@@ -171,6 +174,7 @@ export const ADMIN_ROLE = "admin";
 
 const BUILT_IN_PERMISSIONS: PermissionCatalog = {
   [TEAM_PERMISSION]: "See the team, add, change and remove people, and pair devices",
+  [PAIR_PERMISSION]: "Pair devices",
   [ROLES_VIEW_PERMISSION]: "See the roles and what each permission allows",
   [ROLES_EDIT_PERMISSION]: "Create, change and delete roles, with any permission (trusted like an admin)",
 };
@@ -339,7 +343,12 @@ export function createDoorman(opts: DoormanOptions) {
 
   // ---------- helpers ----------
 
-  const permissionsOf = (rs: string[], rm: RoleMap) => [...new Set(rs.flatMap((r) => (own(rm, r) ? rm[r] : [])))].sort();
+  /** What `rs` add up to. `doorman.team` brings `doorman.pair`, so whoever manages the team can also grant pairing. */
+  const permissionsOf = (rs: string[], rm: RoleMap) => {
+    const perms = new Set(rs.flatMap((r) => (own(rm, r) ? rm[r] : [])));
+    if (perms.has(TEAM_PERMISSION)) perms.add(PAIR_PERMISSION);
+    return [...perms].sort();
+  };
   const holds = (perms: readonly string[], perm: string) => perms.includes("*") || perms.includes(perm);
   const holdsAll = (perms: readonly string[], wanted: readonly string[]) => wanted.every((w) => holds(perms, w));
   const can = (p: Principal | null | undefined, perm: string) => !!p && holds(p.permissions, perm);
@@ -1070,11 +1079,11 @@ export function createDoorman(opts: DoormanOptions) {
 
   /**
    * The roles (not "admin") and the permission catalog. For anyone with `doorman.roles.view` or `.edit`, or
-   * `doorman.team` (whose screens offer roles to grant).
+   * `doorman.team` or `doorman.pair` (whose screens offer roles to grant).
    */
   async function listRoles(actor: Principal | null | undefined): Promise<{ roles: ManagedRole[]; catalog: PermissionCatalog }> {
     requireManaged();
-    if (!actor || ![ROLES_VIEW_PERMISSION, ROLES_EDIT_PERMISSION, TEAM_PERMISSION].some((p) => can(actor, p))) {
+    if (!actor || ![ROLES_VIEW_PERMISSION, ROLES_EDIT_PERMISSION, TEAM_PERMISSION, PAIR_PERMISSION].some((p) => can(actor, p))) {
       throw new DoormanError("forbidden", "not allowed");
     }
     const rm = await currentRoles();
@@ -1141,8 +1150,8 @@ export function createDoorman(opts: DoormanOptions) {
   }
 
   // ---------- device pairing ----------
-  // The device asks for a code and shows it; a signed-in team manager enters it and picks the device's name and
-  // roles; the device, polling with its private token, then gets its own long-lived session.
+  // The device asks for a code and shows it; someone signed in with `doorman.pair` enters it and picks the device's name
+  // and roles; the device, polling with its private token, then gets its own long-lived session.
 
   async function startPairing(ip: string) {
     if (!(await within(`pair:ip:${ip}`, 10, 3600))) throw new DoormanError("forbidden", "too many pairing codes");
@@ -1159,7 +1168,7 @@ export function createDoorman(opts: DoormanOptions) {
   const pairKey = (code: string) => code.replace(/[\s-]/g, "").toUpperCase();
 
   async function approvePairing(actor: Principal | null | undefined, code: string, input: { name: string; roles: string[] }) {
-    requireTeam(actor);
+    if (!actor || !can(actor, PAIR_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
     const name = checkName(input.name);
     const rs = grantable(actor, input.roles, await currentRoles());
     const key = pairKey(String(code));

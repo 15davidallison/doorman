@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.2 (2026-12-22)
+
+**Pairing has its own permission.** Pairing a device needed `doorman.team`, which also manages people. An app can now
+give `doorman.pair` to any role.
+
+- `doorman.pair` allows approving a pairing code, and nothing else on the team. As before, a device gets only roles
+  its pairer could grant. Seeing, renaming and removing devices still needs `doorman.team`.
+- `doorman.team` includes `doorman.pair`, so existing roles work as before. `me()` and `principal.permissions` now list
+  `doorman.pair` for anyone with `doorman.team`.
+- With managed roles, `doorman.pair` is in the catalog, and its holders can list the roles (`GET /roles`) to offer them.
+- New export: `PAIR_PERMISSION`. The table schema is unchanged.
+
 ## v0.3.1 (2026-12-21)
 
 People can change their own name, and names are now unique, so it's clear who did what. Table schema version 4 adds

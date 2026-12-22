@@ -52,10 +52,11 @@ describe("managed roles: configuration", () => {
     assert.throws(() => setup({ permissions: { "menu.edit": "" } }), /description/);
     assert.throws(() => setup({ permissions: { "*": "everything" } }), /permission "\*"/);
   });
-  test("doorman.team, doorman.roles.view and doorman.roles.edit are in every catalog", () => {
+  test("doorman's own permissions are in every catalog", () => {
     const { d } = setup({ permissions: CATALOG });
     assert.ok(d.managedRoles);
     assert.ok(d.catalog["doorman.team"]);
+    assert.ok(d.catalog["doorman.pair"]);
     assert.ok(d.catalog["doorman.roles.view"]);
     assert.ok(d.catalog["doorman.roles.edit"]);
     assert.equal(d.catalog["menu.edit"], "Change the menu");
@@ -237,6 +238,15 @@ describe("managed roles: who may see and edit them", () => {
     const plain = await reload(d, THIRD, tick);
     await rejects(d.listRoles(plain), "forbidden");
     await rejects(d.listRoles(null), "forbidden");
+  });
+
+  test("doorman.pair can list roles (to offer them for a device) but not change them", async () => {
+    const { d, admin, tick } = await managed();
+    await d.createRole(admin, { name: "pairer", permissions: ["doorman.pair"] });
+    await d.addPerson(admin, { phone: THIRD, name: "Tess", roles: ["pairer"] });
+    const pairer = await reload(d, THIRD, tick);
+    assert.ok((await d.listRoles(pairer)).roles.every((r) => !r.editable));
+    await rejects(d.createRole(pairer, { name: "x", permissions: [] }), "forbidden");
   });
 
   test("team grants use the table's roles", async () => {

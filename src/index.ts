@@ -11,6 +11,7 @@ export {
   DoormanError,
   type DoormanOptions,
   type ManagedRole,
+  PAIR_PERMISSION,
   type PairingStatus,
   type PermissionCatalog,
   type Principal,
