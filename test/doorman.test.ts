@@ -188,7 +188,7 @@ describe("team", () => {
     assert.equal(team.find((m) => m.name === "Sam Staff")?.phone, "…0102");
   });
 
-  test("anyone changes their own name, admins included, and nothing else about themselves", async () => {
+  test("people change their own name, admins included, and keep their roles", async () => {
     const t = await withOwnerAndStaff();
     const admin = await t.d.updateProfile(t.admin, { name: "  Dana Admin " });
     assert.equal(admin.name, "Dana Admin");
@@ -199,7 +199,13 @@ describe("team", () => {
       (await t.d.listTeam(t.admin)).map((m) => m.name),
       ["Dana Admin", "Olive Owner", "Sam"],
     );
-    assert.equal(t.events.filter((e) => e.event === "profile.changed").length, 2);
+    assert.deepEqual(
+      t.events.filter((e) => e.event === "profile.changed").map((e) => [e.data.by, e.data.principal]),
+      [
+        [t.admin.id, t.admin.id],
+        [staff.id, staff.id],
+      ],
+    );
     // Signing in again keeps the name.
     assert.equal((await signIn(t.d, ADMIN, t.tick)).principal.name, "Dana Admin");
   });
@@ -212,6 +218,19 @@ describe("team", () => {
     await assert.rejects(t.d.updateProfile(null, { name: "X" }), { code: "forbidden" });
     const { principal } = await t.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
     await assert.rejects(t.d.updateProfile(principal, { name: "Root" }), { code: "forbidden" });
+    const pair = await t.d.startPairing(IP);
+    await t.d.approvePairing(t.admin, pair.code, { name: "Tablet", roles: ["tablet"] });
+    const device = await t.d.pairingStatus(pair.code, pair.token);
+    assert.ok(device.status === "approved");
+    await assert.rejects(t.d.updateProfile(device.principal, { name: "Root" }), { code: "forbidden" });
+  });
+
+  test("a removed admin can't change their name, even with a principal loaded before the removal", async () => {
+    const t = await withOwnerAndStaff();
+    const later = setup({ store: t.store, admins: [], now: () => t.clock.now });
+    await assert.rejects(later.d.updateProfile(t.admin, { name: "Dana" }), { code: "not_found" });
+    assert.equal((await t.store.get("PRINCIPAL", t.admin.id))?.name, "Admin");
+    assert.equal(later.events.filter((e) => e.event === "profile.changed").length, 0);
   });
 
   test("staff can't see or manage the team", async () => {

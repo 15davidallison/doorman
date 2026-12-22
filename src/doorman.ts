@@ -888,15 +888,20 @@ export function createDoorman(opts: DoormanOptions) {
 
   /**
    * Changes your own name. Only people (not test principals or devices); admins included, since nobody else can
-   * change them. The one thing anyone may change about themselves: roles stay with whoever can grant them.
+   * change them. Roles aren't changed here: they stay with whoever can grant them.
    */
   async function updateProfile(actor: Principal | null | undefined, input: { name: string }): Promise<Principal> {
     if (actor?.kind !== "person") throw new DoormanError("forbidden", "not allowed");
     const name = cleanName(input.name);
     if (!name) throw new DoormanError("invalid", "name must be 1-60 characters");
-    if (!(await store.update("PRINCIPAL", actor.id, { name }))) throw new DoormanError("not_found", "no such member");
-    log("profile.changed", { principal: actor.id });
-    return (await loadPrincipal(actor.id))?.principal as Principal;
+    // `actor` may be out of date: a removed admin's item still exists, but only loadPrincipal knows they're gone.
+    const gone = () => new DoormanError("not_found", "no such member");
+    if (!(await loadPrincipal(actor.id))) throw gone();
+    if (!(await store.update("PRINCIPAL", actor.id, { name }))) throw gone();
+    log("profile.changed", { by: actor.id, principal: actor.id });
+    const after = await loadPrincipal(actor.id);
+    if (!after) throw gone();
+    return after.principal;
   }
 
   /**
