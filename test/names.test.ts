@@ -122,6 +122,32 @@ describe("unique names", () => {
     assert.deepEqual([m.name, m.roles], ["Samuel", ["tablet"]]);
   });
 
+  test("adding and removing log the name", async () => {
+    const t = await withSam();
+    const tablet = await pair(t, "Tablet");
+    const { principal: ci } = await t.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
+    await t.d.updateMember(t.admin, t.sam.id, { name: "Samuel" });
+    await t.d.removeMember(t.admin, t.sam.id);
+    const by = t.admin.id;
+    const logged = (es: typeof t.events) =>
+      es.filter((e) => e.event.startsWith("team.") && e.event !== "team.changed").map((e) => [e.event, e.data]);
+    assert.deepEqual(logged(t.events), [
+      ["team.admin_added", { principal: by, name: "Admin" }],
+      ["team.added", { by, principal: t.sam.id, name: "Sam Lee", roles: ["staff"], providers: [] }],
+      ["team.device_paired", { by, principal: tablet.id, name: "Tablet", roles: ["tablet"] }],
+      ["team.test_created", { principal: ci.id, name: "CI" }],
+      ["team.removed", { by, principal: t.sam.id, name: "Samuel" }],
+    ]);
+    // Signing in again adds nobody.
+    await signIn(t.d, ADMIN, t.tick);
+    assert.equal(t.events.filter((e) => e.event === "team.admin_added").length, 1);
+
+    // Two processes, one after the other, without the admin's number: the removal is logged once.
+    const later = [0, 1].map(() => setup({ store: t.store, admins: [], now: () => t.clock.now }));
+    for (const l of later) await l.d.session("any").then(() => l.d.checkSignIn(ADMIN, "123456", IP));
+    assert.deepEqual(logged(later.flatMap((l) => l.events)), [["team.admin_removed", { principal: by, name: "Admin" }]]);
+  });
+
   test("renaming a member logs both names; changing only their roles logs neither", async () => {
     const t = await withSam();
     await t.d.updateMember(t.admin, t.sam.id, { name: "Samuel" });

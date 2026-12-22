@@ -399,6 +399,7 @@ export function createDoorman(opts: DoormanOptions) {
         const holder = link && (await store.get("PRINCIPAL", String(link.principalId)));
         if (holder?.viaAdmins === true) {
           await store.update("PRINCIPAL", holder.sk, { signedOutAt: now() });
+          log("team.admin_removed", { principal: holder.sk, name: holder.name });
         }
       }
       if (recorded.join(",") !== current.join(",")) await store.put({ pk: "SETTINGS", sk: "admins", phones: current });
@@ -509,7 +510,9 @@ export function createDoorman(opts: DoormanOptions) {
       await store.delete("PRINCIPAL", id); // a concurrent sign-in linked first: use theirs
       return lookupPhone(phone);
     }
-    return (await loadPrincipal(id))?.principal;
+    const created = (await loadPrincipal(id))?.principal;
+    if (created) log("team.admin_added", { principal: id, name: created.name });
+    return created;
   }
 
   async function createSession(p: Principal): Promise<Session> {
@@ -840,7 +843,7 @@ export function createDoorman(opts: DoormanOptions) {
       await store.put({ pk: "KEY", sk: sha(key), principalId: id, createdAt: now() });
       await store.put({ pk: "PRINCIPAL", sk: id, kind: "test", name, roles: [...new Set(input.roles)].sort(), keyHash: sha(key), createdAt: now() });
     });
-    log("team.test_created", { principal: id });
+    log("team.test_created", { principal: id, name });
     return { principal: (await loadPrincipal(id))?.principal as Principal, key };
   }
 
@@ -910,7 +913,7 @@ export function createDoorman(opts: DoormanOptions) {
       await store.delete("PRINCIPAL", id).catch(() => undefined); // report the first error, not this one
       throw e;
     }
-    log("team.added", { by: actor.id, principal: id, roles: rs, providers: identities.map(providerOf) });
+    log("team.added", { by: actor.id, principal: id, name, roles: rs, providers: identities.map(providerOf) });
     return member(actor, (await loadPrincipal(id, rm))?.principal as Principal);
   }
 
@@ -1004,7 +1007,7 @@ export function createDoorman(opts: DoormanOptions) {
     for (const identity of strings(item.identities)) await unlink("IDENTITY", identity, id);
     if (typeof item.keyHash === "string") await store.delete("KEY", item.keyHash);
     await store.delete("PRINCIPAL", id);
-    log("team.removed", { by: actor.id, principal: id });
+    log("team.removed", { by: actor.id, principal: id, name: principal.name });
   }
 
   /** Ends every session a member has (theirs to do for themselves, or a manager's for them). */
@@ -1171,7 +1174,7 @@ export function createDoorman(opts: DoormanOptions) {
       await store.delete("PRINCIPAL", id);
       throw new DoormanError("not_found", "that code has expired");
     }
-    log("team.device_paired", { by: actor.id, principal: id, roles: rs });
+    log("team.device_paired", { by: actor.id, principal: id, name, roles: rs });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 

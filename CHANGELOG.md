@@ -18,6 +18,9 @@ items and rewrites nothing (`docs/schema.md`).
 - A configured admin's first sign-in creates "Admin", or "Admin 2" and so on when that's taken.
 - Name changes are logged with the old and new name (`fromName` and `name`): in the new event `profile.changed` for
   your own, and in `team.changed` for someone else's.
+- Adding and removing are logged with the `name` too: in `team.added`, `team.device_paired`, `team.test_created` and
+  `team.removed`, and in two new events for configured admins, `team.admin_added` (their first sign-in) and
+  `team.admin_removed` (their number left `admins`).
 - If saving a new member's phone or identity fails, the member is removed again, so adding them can be retried.
 
 ## v0.3.0 (2026-12-20)

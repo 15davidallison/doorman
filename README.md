@@ -341,14 +341,17 @@ time, whatever the number. Logs are structured JSON events (`signin.code_sent`,
 `signin.failed`, `signin.consent_recorded`, `signin.opted_out`, `team.changed`, `role.changed`, …) with phone
 numbers masked.
 
-**Audit trail.** Every team and role change is an event naming who made it (`by`) and what changed: `team.added`,
-`team.changed` (with the roles `from` and to, and for a new name `fromName` and `name`), `team.removed`,
+**Audit trail.** Every team and role change is an event saying what changed and, when a member made it, who (`by`):
+`team.added`, `team.changed` (with the roles `from` and to, and for a new name `fromName` and `name`), `team.removed`,
 `team.signed_out`, `team.identity_linked`, `team.identity_unlinked`, `team.device_paired`, `role.created`,
 `role.changed` (with the permissions `from` and to) and `role.deleted` (with what the role held). Someone changing
-their own name is `profile.changed`, with the same `by`, `fromName` and `name`. doorman doesn't store them: they go
-wherever the `log` option sends them, by default one JSON line on stdout, which on Lambda means the function's
-CloudWatch log group. Keep the events as long as your audit needs, for example by setting the function's log retention
-or sending these events to a log of their own.
+their own name is `profile.changed`, with the same `by`, `fromName` and `name`. The events for adding, pairing and
+removing include the `name`, so an ID in an older event can be traced to someone who has since left. Three events have
+no `by`: `team.admin_added` (a configured admin's first sign-in), `team.admin_removed` (their number left `admins`;
+logged on the next request) and `team.test_created`. doorman doesn't store them: they go wherever the `log` option
+sends them, by default one JSON line on stdout, which on Lambda means the function's CloudWatch log group. Keep the
+events as long as your audit needs, for example by setting the function's log retention or sending these events to a
+log of their own.
 
 Phone numbers default to the US and Canada (`usPhone`). Pass your own `phone` parser to accept others.
 
