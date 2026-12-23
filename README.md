@@ -341,6 +341,31 @@ With `testSignIn`:
 
 Without it, all of these are refused.
 
+### Timed real sign-in
+
+A test stage can use the fixed code most of the time and real codes for a while, to try the real sign-in or to show
+the app to people. Give doorman both providers:
+
+```ts
+createDoorman({
+  // ...
+  testSignIn,
+  codes: twilioVerify({ /* ... */ }),
+  testCodes: testSignIn ? fixedCode(Resource.DevSignInCode.value) : undefined,
+  consent: CONSENT,
+});
+```
+
+- `testCodes` is used unless real sign-in is on. Real sign-in is on until the time in `realSignInUntil` (a number,
+  epoch milliseconds) on the table's item `pk: "SETTINGS"`, `sk: "signin"`. It's an end time, so it ends by itself.
+- Your deployment tooling writes that item. doorman has no route for it, and only reads it.
+- A change applies within 10 seconds. While real sign-in is on, the fixed code is refused; texts are counted, limited
+  and recorded as consent like any other. Test API keys keep working.
+- A code sent just before the end can't be used after it: ask for a new one.
+- If the setting can't be read, sign-in fails. It never falls back to the fixed code.
+
+`testCodes` needs `testSignIn: true` and a real provider in `codes`.
+
 ## Deployment requirements
 
 - **A trusted client address.** `doormanHono` needs an `ip` function that reads an address your infrastructure sets

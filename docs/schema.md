@@ -1,4 +1,4 @@
-# Table schema (version 5)
+# Table schema (version 6)
 
 One DynamoDB table per app: partition key `pk` (string), sort key `sk` (string), TTL attribute `expires` (epoch
 seconds). DynamoDB deletes expired items lazily, so doorman also ignores any item whose `expires` has passed.
@@ -15,6 +15,7 @@ seconds). DynamoDB deletes expired items lazily, so doorman also ignores any ite
 | `PAIR` | pairing code (8 characters, no dash) | `tokenHash`, `principalId`? (set on approval) | 10 minutes |
 | `RATE` | `<limit key>#<window s>#<window number>` | `n` | end of window |
 | `SETTINGS` | `admins` | `phones` (the `admins` list last seen, E.164, sorted) | never |
+| `SETTINGS` | `signin` | `realSignInUntil`? (number): with `testCodes`, codes are real until then. Written by your own tooling, never by doorman, which ignores other attributes | never |
 | `CONSENT#<E.164>` | `<ISO 8601 time>#<random>` | `type` (`opt_in`/`opt_out`), `at`, `channel` (`sms`), `method`, `principalId`?; opt-in: `notice`, `version`, `ip`, `userAgent`?, `page`?, `providerRef`?; opt-out: `detail` | never |
 | `CONSENT_NOTICE` | `<version>#<hash>` | `version`, `notice` (exact wording), `termsUrl`, `createdAt` | never |
 
