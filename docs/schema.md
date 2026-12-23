@@ -62,6 +62,8 @@ Times other than `expires` are epoch milliseconds.
 
 ## Version history
 
+- **6** (v0.3.3): adds `SETTINGS`/`signin`. Nothing is rewritten. Earlier releases ignore the item, so a rollback keeps
+  working (sign-in then uses the provider in `codes`, whatever the item says).
 - **5** (v0.3.2): a device's `PRINCIPAL` has `expires` between approval and collection. Nothing is rewritten: devices
   already in the table have no `expires` and stay. Earlier releases don't remove it, so after a rollback (or while a
   deploy is under way) a device approved by v0.3.2 but collected through an earlier release is signed out when its

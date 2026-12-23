@@ -112,7 +112,7 @@ export interface DoormanOptions {
   consent?: ConsentNotice;
   /**
    * Allows the fixed-code provider and test API keys. Off unless set to true: turn it on only for local development
-   * and stages nobody else can reach.
+   * and stages the public can't reach (with `testCodes`, whenever real sign-in is off).
    */
   testSignIn?: boolean;
   /**

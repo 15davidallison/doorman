@@ -317,11 +317,12 @@ else's needs `doorman.team`.
 
 ## Local development and tests
 
-Test sign-in is off unless you turn it on with `testSignIn: true`. Turn it on only where nobody else can reach the
-app, such as your own personal development stage, deciding from an explicit list so any other stage stays off:
+Test sign-in is off unless you turn it on with `testSignIn: true`. Turn it on only where the public can't reach
+the app, such as your own personal development stage or a test stage behind its own access control, deciding from an
+explicit list so any other stage stays off:
 
 ```ts
-const testSignIn = ["dev-alex"].includes(Resource.App.stage); // your own stage, never a shared one
+const testSignIn = ["dev-alex"].includes(Resource.App.stage); // never a stage the public can reach
 
 createDoorman({
   // ...
@@ -362,6 +363,8 @@ createDoorman({
 - A change applies within 10 seconds. While real sign-in is on, the fixed code is refused; texts are counted, limited
   and recorded as consent like any other. Test API keys keep working.
 - A code sent just before the end can't be used after it: ask for a new one.
+- Keep the stage behind its own access control whenever the fixed code is in use. If you open the stage to show it to
+  people, turn real sign-in on at least 10 seconds before, and close the stage again no later than `realSignInUntil`.
 - If the setting can't be read, sign-in fails. It never falls back to the fixed code.
 
 `testCodes` needs `testSignIn: true` and a real provider in `codes`.
