@@ -200,7 +200,8 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
     return c.json({ member: await d.updateMember(c.get("principal"), c.req.param("id"), input) });
   });
   routes.delete("/team/:id", async (c) => {
-    await d.removeMember(c.get("principal"), c.req.param("id"));
+    // ?devices=true: the devices they paired too.
+    await d.removeMember(c.get("principal"), c.req.param("id"), { devices: c.req.query("devices") === "true" });
     return c.json({ ok: true });
   });
   routes.post("/team/:id/sign-out", async (c) => {
@@ -248,10 +249,11 @@ export function doormanHono(d: Doorman, opts: DoormanHonoOptions) {
     setSession(c, s.session);
     return c.json({ status: s.status, principal: publicPrincipal(s.principal) });
   });
-  // Manager side.
+  // The side of whoever pairs it.
   routes.post("/pair/:code/approve", async (c) => {
     const b = await body(c);
-    const m = await d.approvePairing(c.get("principal"), c.req.param("code"), { name: str(b.name), roles: list(b.roles) });
+    const input = { name: str(b.name), roles: list(b.roles), replace: b.replace === true };
+    const m = await d.approvePairing(c.get("principal"), c.req.param("code"), input);
     return c.json({ member: m }, 201);
   });
 

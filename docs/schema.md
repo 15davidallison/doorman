@@ -1,11 +1,11 @@
-# Table schema (version 4)
+# Table schema (version 5)
 
 One DynamoDB table per app: partition key `pk` (string), sort key `sk` (string), TTL attribute `expires` (epoch
 seconds). DynamoDB deletes expired items lazily, so doorman also ignores any item whose `expires` has passed.
 
 | `pk` | `sk` | Attributes | Expires |
 |---|---|---|---|
-| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `identities`? (list of `<provider>:<subject>`), `identitiesRev`? (random, changes with every write of `identities`), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never |
+| `PRINCIPAL` | principal ID (UUID) | `kind` (`person`/`device`/`test`), `name`, `phone`? (E.164), `identities`? (list of `<provider>:<subject>`), `identitiesRev`? (random, changes with every write of `identities`), `roles` (list), `createdAt`, `createdBy`?, `signedOutAt`?, `keyHash`?, `viaAdmins`? | never; a device with its pairing code until it collects its session |
 | `PHONE` | E.164 number | `principalId` | never |
 | `IDENTITY` | `<provider>:<subject>`, e.g. `github:12345` | `principalId` | never |
 | `NAME` | a name being saved, in lower case | `lock` (random) | 1 minute, or when saved |
@@ -29,7 +29,8 @@ Times other than `expires` are epoch milliseconds.
   number isn't in `admins`. Once per process, doorman compares `admins` with `SETTINGS`/`admins` and sets
   `signedOutAt` on every removed admin's principal, so their earlier sessions stay ended if the number returns.
 - Pairing approval and collection are conditional writes (`principalId` must be absent to approve; collecting is a
-  conditional delete), so one code yields one device and one session.
+  conditional delete), so one code yields one device and one session. An approved device's `PRINCIPAL` has the code's
+  `expires` until the device collects its session, which removes the attribute. `createdBy` is who paired it.
 - `NAME` items make names unique within an app. One is held (conditional put) only while a name is checked against
   every `PRINCIPAL` and saved, so two saves of the same name can't both pass the check. Once saved, the principal's
   own `name` is what holds it.
@@ -60,6 +61,10 @@ Times other than `expires` are epoch milliseconds.
 
 ## Version history
 
+- **5** (v0.3.2): a device's `PRINCIPAL` has `expires` between approval and collection. Nothing is rewritten: devices
+  already in the table have no `expires` and stay. Earlier releases don't remove it, so after a rollback (or while a
+  deploy is under way) a device approved by v0.3.2 but collected through an earlier release is signed out when its
+  code expires, and has to be paired again.
 - **4** (v0.3.1): adds `NAME`. Nothing is rewritten: names saved by earlier releases stay as they are, even if two are
   the same or they aren't ASCII, until someone changes them. Earlier releases ignore the new items, so a rollback
   keeps working (it then doesn't check that names are unique).

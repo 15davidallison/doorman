@@ -22,6 +22,8 @@ export interface Principal {
   identities?: string[];
   roles: string[];
   permissions: string[];
+  /** Devices only: the ID of whoever paired it, who may have left since. */
+  pairedBy?: string;
 }
 
 /** A team member as an owner's screen shows them. */
@@ -34,6 +36,8 @@ export interface TeamMember {
   /** Linked external identities, `<provider>:<subject>`. */
   identities: string[];
   roles: string[];
+  /** Devices only: the ID of the member who paired it. If nobody on the team has that ID, they have left. */
+  pairedBy?: string;
   /** False when the viewer can't change or remove this member (themselves, an admin, or someone with more rights). */
   editable: boolean;
 }
@@ -367,6 +371,7 @@ export function createDoorman(opts: DoormanOptions) {
       ...(identities.length > 0 && { identities }),
       roles: rs,
       permissions: permissionsOf(rs, rm),
+      ...(i.kind === "device" && typeof i.createdBy === "string" && { pairedBy: i.createdBy }),
     };
   }
 
@@ -477,17 +482,22 @@ export function createDoorman(opts: DoormanOptions) {
    * Runs `save`, which writes `name` to principal `id`, only if no other principal has that name. The `NAME` item
    * reserves it meanwhile, so of two saves at once only one goes ahead; after that the saved principal itself holds
    * the name. A removed admin's name stays taken, as they return with it if their number does, except for a
-   * principal with the same `phone`.
+   * principal with the same `phone`. A holder that `replace` accepts doesn't count: `save` gets it, to delete.
    */
-  async function withName<T>(name: string, { id, phone }: { id: string; phone?: string }, save: () => Promise<T>): Promise<T> {
+  async function withName<T>(
+    name: string,
+    { id, phone, replace }: { id: string; phone?: string; replace?: (holder: Item) => boolean },
+    save: (replaced: Item[]) => Promise<T>,
+  ): Promise<T> {
     const taken = () => new DoormanError("conflict", "that name is already on the team");
     const key = nameKey(name);
     const lock = token();
     if (!(await store.put({ pk: "NAME", sk: key, lock, expires: sec() + NAME_LOCK_S }, { ifAbsent: true }))) throw taken();
     try {
       const sameHolder = (i: Item) => i.sk === id || (phone !== undefined && i.phone === phone && revokedAdmin(i));
-      if ((await store.query("PRINCIPAL")).some((i) => nameKey(i.name) === key && !sameHolder(i))) throw taken();
-      return await save();
+      const holders = (await store.query("PRINCIPAL")).filter((i) => nameKey(i.name) === key && !sameHolder(i));
+      if (holders.some((i) => !replace?.(i))) throw taken();
+      return await save(holders);
     } finally {
       // If this fails the reservation expires by itself, so it mustn't fail a save that worked.
       await store.delete("NAME", key, { equals: { field: "lock", value: lock } }).catch(() => undefined);
@@ -575,6 +585,7 @@ export function createDoorman(opts: DoormanOptions) {
     ...(p.phone && { phone: maskPhone(p.phone) }),
     identities: p.identities ?? [],
     roles: p.roles,
+    ...(p.pairedBy && { pairedBy: p.pairedBy }),
     editable: outranks(actor, p),
   });
 
@@ -1007,16 +1018,41 @@ export function createDoorman(opts: DoormanOptions) {
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 
-  /** Removes a member. Their sessions and API key stop working at once. */
-  async function removeMember(actor: Principal | null | undefined, id: string) {
+  /**
+   * Removes a member. Their sessions and API key stop working at once. Devices they paired are members of their own
+   * and stay, unless `devices` is true: then those go too, with any that those devices paired. If you can't remove
+   * one of them, nothing is removed.
+   */
+  async function removeMember(actor: Principal | null | undefined, id: string, opts: { devices?: boolean } = {}) {
     requireTeam(actor);
     const { item, principal } = await editableTarget(actor, id);
+    if (opts.devices === true) {
+      // Before the member: if a delete fails, the member is still there and a retry removes the rest.
+      for (const d of await pairedDevices(actor, id)) {
+        await store.delete("PRINCIPAL", d.id);
+        log("team.removed", { by: actor.id, principal: d.id, name: d.name });
+      }
+    }
     // Links first: if a later write fails, what's left is a principal that can't sign in and can be removed again.
     if (principal.phone) await unlink("PHONE", principal.phone, id);
     for (const identity of strings(item.identities)) await unlink("IDENTITY", identity, id);
     if (typeof item.keyHash === "string") await store.delete("KEY", item.keyHash);
     await store.delete("PRINCIPAL", id);
     log("team.removed", { by: actor.id, principal: id, name: principal.name });
+  }
+
+  /** The devices `id` paired, and those that they paired in turn. Throws if `actor` can't remove them all. */
+  async function pairedDevices(actor: Principal, id: string): Promise<Principal[]> {
+    const rm = await currentRoles();
+    const all = (await store.query("PRINCIPAL")).filter((i) => i.kind === "device").map((i) => toPrincipal(i, rm));
+    const from = new Set([id]);
+    // A Set's loop also visits what's added during it, so this follows every chain.
+    for (const by of from) for (const d of all) if (d.pairedBy === by) from.add(d.id);
+    from.delete(id);
+    const found = all.filter((d) => from.has(d.id));
+    const refused = found.find((d) => !outranks(actor, d));
+    if (refused) throw new DoormanError("forbidden", `you can't remove a device they paired: ${refused.name}`);
+    return found;
   }
 
   /** Ends every session a member has (theirs to do for themselves, or a manager's for them). */
@@ -1167,23 +1203,53 @@ export function createDoorman(opts: DoormanOptions) {
 
   const pairKey = (code: string) => code.replace(/[\s-]/g, "").toUpperCase();
 
-  async function approvePairing(actor: Principal | null | undefined, code: string, input: { name: string; roles: string[] }) {
+  /**
+   * Approves a device's code, giving it a name and roles. You need `doorman.pair`. Without `doorman.team` you can't
+   * give it a role that pairs, or a device could go on adding devices after whoever paired it has left.
+   *
+   * With `replace`, a device already using the name is removed, if you paired it or manage the team (and it has no
+   * permissions you lack). An approval its device never collected is replaced that way without asking.
+   */
+  async function approvePairing(
+    actor: Principal | null | undefined,
+    code: string,
+    input: { name: string; roles: string[]; replace?: boolean },
+  ) {
     if (!actor || !can(actor, PAIR_PERMISSION)) throw new DoormanError("forbidden", "not allowed");
     const name = checkName(input.name);
-    const rs = grantable(actor, input.roles, await currentRoles());
+    const rm = await currentRoles();
+    const rs = grantable(actor, input.roles, rm);
+    if (!can(actor, TEAM_PERMISSION) && holds(permissionsOf(rs, rm), PAIR_PERMISSION)) {
+      throw new DoormanError("forbidden", "only someone who manages the team can give a device a role that pairs devices");
+    }
     const key = pairKey(String(code));
     const pending = await store.get("PAIR", key);
     if (!pending || pending.principalId) throw new DoormanError("not_found", "that code has expired");
     const id = randomUUID();
-    await withName(name, { id }, () =>
-      store.put({ pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id }),
-    );
+    const uncollected = (i: Item) => i.expires !== undefined;
+    const replace = (i: Item) =>
+      i.kind === "device" &&
+      (input.replace === true || uncollected(i)) &&
+      (i.createdBy === actor.id || can(actor, TEAM_PERMISSION)) &&
+      outranks(actor, toPrincipal(i, rm));
+    const replaced = await withName(name, { id, replace }, async (holders) => {
+      for (const i of holders) {
+        // Without `replace`, only if it's still uncollected: the device may be collecting its session right now.
+        const gone = await store.delete("PRINCIPAL", i.sk, input.replace === true ? undefined : { has: "expires" });
+        if (!gone && input.replace !== true) throw new DoormanError("conflict", "that name is already on the team");
+        log("team.removed", { by: actor.id, principal: i.sk, name: i.name });
+      }
+      // Expires with the code, until the device collects its session: an approval nobody collects leaves nothing.
+      const item = { pk: "PRINCIPAL", sk: id, kind: "device", name, roles: rs, createdAt: now(), createdBy: actor.id };
+      await store.put({ ...item, expires: pending.expires });
+      return holders.map((i) => i.sk);
+    });
     // Only the first approval wins; a second manager approving at the same moment gets "expired" and leaves nothing.
     if (!(await store.update("PAIR", key, { principalId: id }, { lacks: "principalId" }))) {
       await store.delete("PRINCIPAL", id);
       throw new DoormanError("not_found", "that code has expired");
     }
-    log("team.device_paired", { by: actor.id, principal: id, name, roles: rs });
+    log("team.device_paired", { by: actor.id, principal: id, name, roles: rs, ...(replaced.length > 0 && { replaced }) });
     return member(actor, (await loadPrincipal(id))?.principal as Principal);
   }
 
@@ -1197,7 +1263,10 @@ export function createDoorman(opts: DoormanOptions) {
     if (!claimed) return { status: "expired" };
     const p = await loadPrincipal(String(pending.principalId));
     if (!p) return { status: "expired" };
-    return { status: "approved", session: await createSession(p.principal), principal: p.principal };
+    const session = await createSession(p.principal);
+    // Collected: the device stays on the team from now on. False if it was removed or replaced meanwhile.
+    if (!(await store.update("PRINCIPAL", p.principal.id, { expires: undefined }))) return { status: "expired" };
+    return { status: "approved", session, principal: p.principal };
   }
 
   return {

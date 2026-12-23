@@ -337,6 +337,126 @@ describe("device pairing", () => {
     await t.d.addPerson(owner, { phone: STRANGER, name: "New", roles: ["staff"] });
   });
 
+  /** Staff and the owner can both pair. `approve` approves a new code; `pairAs` also collects the session. */
+  async function withPairers() {
+    const roles = { ...ROLES, staff: ["doorman.pair", "hot.press"], kiosk: ["doorman.pair"] };
+    const t = await withOwnerAndStaff({ roles });
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    const approve = async (actor: typeof staff, input: { name: string; roles?: string[]; replace?: boolean }) => {
+      const pair = await t.d.startPairing(`192.0.2.${++ip}`);
+      const device = await t.d.approvePairing(actor, pair.code, { roles: ["tablet"], ...input });
+      return { device, collect: () => t.d.pairingStatus(pair.code, pair.token) };
+    };
+    let ip = 10;
+    const pairAs = async (actor: typeof staff, input: { name: string; roles?: string[]; replace?: boolean }) => {
+      const { device, collect } = await approve(actor, input);
+      const s = await collect();
+      if (s.status !== "approved") throw new Error(s.status);
+      return { device, principal: s.principal, session: s.session.id };
+    };
+    const names = async () => (await t.d.listTeam(t.admin)).filter((m) => m.kind === "device").map((m) => m.name);
+    return { ...t, staff, owner, approve, pairAs, names };
+  }
+  const taken = { code: "conflict", message: "that name is already on the team" };
+
+  test("only a team manager can give a device a role that pairs", async () => {
+    const t = await withPairers();
+    await assert.rejects(t.approve(t.staff, { name: "Mine", roles: ["staff"] }), { code: "forbidden" });
+    await assert.rejects(t.approve(t.staff, { name: "Mine", roles: ["tablet", "kiosk"] }), { code: "forbidden" });
+    const kiosk = await t.pairAs(t.owner, { name: "Kiosk", roles: ["kiosk"] });
+    await assert.rejects(t.approve(kiosk.principal, { name: "Next", roles: ["kiosk"] }), { code: "forbidden" });
+  });
+
+  test("the team list says who paired each device", async () => {
+    const t = await withPairers();
+    const { device } = await t.pairAs(t.staff, { name: "Tablet" });
+    assert.equal(device.pairedBy, t.staffId);
+    const team = await t.d.listTeam(t.owner);
+    assert.equal(team.find((m) => m.id === device.id)?.pairedBy, t.staffId);
+    assert.ok(team.filter((m) => m.kind === "person").every((m) => !("pairedBy" in m)));
+  });
+
+  test("removing a member removes the devices they paired only when asked", async () => {
+    const t = await withPairers();
+    const a = await t.pairAs(t.staff, { name: "A" });
+    await t.d.removeMember(t.owner, t.staffId);
+    assert.ok(await t.d.session(a.session));
+
+    const sam = await t.d.addPerson(t.owner, { phone: STAFF, name: "Sam", roles: ["staff"] });
+    const again = (await signIn(t.d, STAFF, t.tick)).principal;
+    const b = await t.pairAs(again, { name: "B" });
+    const kept = await t.pairAs(t.owner, { name: "C" });
+    await t.d.removeMember(t.owner, sam.id, { devices: true });
+    assert.equal(await t.d.session(b.session), null);
+    assert.ok(await t.d.session(kept.session));
+    assert.deepEqual(await t.names(), ["A", "C"]);
+  });
+
+  test("removing with devices also removes the ones those devices paired", async () => {
+    const t = await withPairers();
+    const kiosk = await t.pairAs(t.owner, { name: "Kiosk", roles: ["kiosk", "tablet"] });
+    const next = await t.pairAs(kiosk.principal, { name: "Next" });
+    // The owner paired the kiosk, which paired "Next". Another owner removes the first, and with them both devices.
+    await t.d.addPerson(t.admin, { phone: STRANGER, name: "Lee", roles: ["owner"] });
+    const lee = (await signIn(t.d, STRANGER, t.tick)).principal;
+    await t.d.removeMember(lee, t.owner.id, { devices: true });
+    assert.deepEqual(await t.names(), []);
+    assert.equal(await t.d.session(next.session), null);
+  });
+
+  test("a member stays if one of their devices can't be removed", async () => {
+    const t = await withOwnerAndStaff({ roles: { ...ROLES, staff: ["doorman.pair", "hot.press"], till: ["till.open"] } });
+    const staff = (await signIn(t.d, STAFF, t.tick)).principal;
+    const owner = (await signIn(t.d, OWNER, t.tick)).principal;
+    const pair = await t.d.startPairing(IP);
+    const device = await t.d.approvePairing(staff, pair.code, { name: "Till", roles: ["tablet"] });
+    await t.d.updateMember(t.admin, device.id, { roles: ["till"] }); // a permission the owner lacks
+    await assert.rejects(t.d.removeMember(owner, t.staffId, { devices: true }), { code: "forbidden", message: /Till/ });
+    const ids = (await t.d.listTeam(t.admin)).map((m) => m.id);
+    assert.ok(ids.includes(t.staffId) && ids.includes(device.id));
+  });
+
+  test("an approval nobody collects frees its name: at once for its approver, for all when the code expires", async () => {
+    const t = await withPairers();
+    const lost = await t.approve(t.staff, { name: "Kitchen" });
+    const found = await t.approve(t.staff, { name: "kitchen" });
+    assert.deepEqual(await lost.collect(), { status: "expired" });
+    assert.equal((await found.collect()).status, "approved");
+    assert.deepEqual(await t.names(), ["kitchen"]);
+
+    await t.approve(t.owner, { name: "Bar" });
+    await assert.rejects(t.approve(t.staff, { name: "Bar", replace: true }), taken); // the owner's, not theirs
+    t.tick(601_000);
+    assert.deepEqual(await t.names(), ["kitchen"]); // a collected device outlives its code
+    await t.pairAs(t.staff, { name: "Bar" });
+  });
+
+  test("replacing a paired device needs replace: true, and that you paired it or manage the team", async () => {
+    const t = await withPairers();
+    const first = await t.pairAs(t.staff, { name: "Kitchen" });
+    await assert.rejects(t.approve(t.staff, { name: "Kitchen" }), taken);
+    assert.ok(await t.d.session(first.session));
+    const second = await t.pairAs(t.staff, { name: "Kitchen", replace: true });
+    assert.equal(await t.d.session(first.session), null);
+    const event = t.events.filter((e) => e.event === "team.device_paired").at(-1);
+    assert.deepEqual(event?.data.replaced, [first.device.id]);
+
+    const third = await t.pairAs(t.owner, { name: "Kitchen", replace: true });
+    assert.equal(await t.d.session(second.session), null);
+    await assert.rejects(t.approve(t.staff, { name: "Kitchen", replace: true }), taken);
+    await assert.rejects(t.approve(t.owner, { name: "Sam Staff", replace: true }), taken); // never a person
+    assert.ok(await t.d.session(third.session));
+  });
+
+  test("a pairer can't replace their device once it has permissions they lack", async () => {
+    const t = await withPairers();
+    const { device, session } = await t.pairAs(t.staff, { name: "Kitchen" });
+    await t.d.updateMember(t.admin, device.id, { roles: ["owner"] });
+    await assert.rejects(t.approve(t.staff, { name: "Kitchen", replace: true }), taken);
+    assert.ok(await t.d.session(session));
+  });
+
   test("staff without doorman.pair can't pair devices", async () => {
     const t = await withOwnerAndStaff();
     const staff = (await signIn(t.d, STAFF, t.tick)).principal;

@@ -153,7 +153,8 @@ When someone changes their own name, pass the result to `setPrincipal` so the sc
   sign in, and the number can be added again as an ordinary member.
 - **`doorman.team`** lets someone see the team, add and change people, and pair, rename and remove devices.
 - **`doorman.pair`** lets someone pair devices and nothing else, so an app can give pairing to any role, e.g.
-  `staff: ["doorman.pair", "orders.view"]`. `doorman.team` includes it. A device gets only roles its pairer could grant.
+  `staff: ["doorman.pair", "orders.view"]`. `doorman.team` includes it. A device gets only roles its pairer could grant,
+  and only someone with `doorman.team` can give a device a role that itself includes `doorman.pair`.
 - **You can grant only what you hold.** A role can be granted only by someone who has every permission in it. Nobody
   can change their own roles or remove themselves, and nobody can change or remove someone else who is an admin or
   has permissions they don't have.
@@ -301,6 +302,18 @@ Both are configurable (`sessions` option). Sessions are random IDs in an `HttpOn
    `useTeam` loads the team list, which they can't see.
 3. The device polls `GET /pair/:code`. Once approved, it gets its own session. The code works once, and only with
    the device's token.
+
+**A device outlives whoever paired it.** It's a member of its own, so removing a person doesn't sign out devices they
+paired. Each device in the team list has `pairedBy`, the ID of whoever paired it. When someone leaves, show their
+devices and offer to remove those too: `client.team.remove(id, { devices: true })` (`DELETE /team/:id?devices=true`)
+also removes every device they paired, and any those devices paired.
+
+**Pairing a device again.** An approval the device never collects disappears when its code expires, and whoever
+approved it can approve a new code under the same name straight away. To pair a device again after it has been signed
+in (say it was reset), send `replace: true` with the approval: the old device with that name is removed. Without it, a
+taken name is refused with `conflict`, so a second tablet can't push out the first by accident. Someone with only
+`doorman.pair` can replace devices they paired themselves, unless the device now has permissions they lack; anyone
+else's needs `doorman.team`.
 
 ## Local development and tests
 

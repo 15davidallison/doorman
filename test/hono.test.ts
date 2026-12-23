@@ -139,6 +139,31 @@ describe("hono routes", () => {
     assert.equal((await a.call("POST", "/api/hot")).status, 200);
   });
 
+  test("replace and ?devices=true reach doorman", async () => {
+    const a = app({ roles: { owner: ["doorman.team", "hot.press"], tablet: ["hot.press"] } });
+    await a.signIn(ADMIN);
+    const added = await a.call("POST", "/api/auth/team", { phone: OWNER, name: "Olive", roles: ["owner"] });
+    const id = (added.body.member as { id: string }).id;
+    const admin = a.cookies()["__Host-doorman_session"];
+    a.reset();
+    await a.signIn(OWNER);
+    const approve = async (extra: object) => {
+      const { code } = (await a.call("POST", "/api/auth/pair")).body;
+      const r = await a.call("POST", `/api/auth/pair/${code}/approve`, { name: "Tablet", roles: ["tablet"], ...extra });
+      return { ...r, code };
+    };
+    const first = await approve({});
+    const owner = a.cookies()["__Host-doorman_session"];
+    assert.equal((await a.call("GET", `/api/auth/pair/${first.code}`)).body.status, "approved");
+    a.cookies()["__Host-doorman_session"] = owner; // collecting signed this browser in as the device
+    assert.equal((await approve({})).status, 409);
+    assert.equal((await approve({ replace: true })).status, 201);
+    a.cookies()["__Host-doorman_session"] = admin;
+    assert.equal((await a.call("DELETE", `/api/auth/team/${id}?devices=true`)).status, 200);
+    const team = (await a.call("GET", "/api/auth/team")).body.team as { name: string }[];
+    assert.deepEqual(team.map((m) => m.name), ["Admin"]);
+  });
+
   test("a test API key works as a bearer token with testSignIn", async () => {
     const a = app();
     const { key } = await a.d.createTestPrincipal({ name: "CI", roles: ["staff"] });
