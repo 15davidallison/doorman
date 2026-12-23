@@ -65,7 +65,9 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
         (await call<{ member: TeamMember }>("POST", "/team", input)).member,
       update: async (id: string, input: { name?: string; roles?: string[] }) =>
         (await call<{ member: TeamMember }>("PATCH", `/team/${enc(id)}`, input)).member,
-      remove: (id: string) => call<{ ok: true }>("DELETE", `/team/${enc(id)}`),
+      /** `devices: true` also removes the devices they paired (those whose `pairedBy` is their ID). */
+      remove: (id: string, opts: { devices?: boolean } = {}) =>
+        call<{ ok: true }>("DELETE", `/team/${enc(id)}${opts.devices === true ? "?devices=true" : ""}`),
       signOutEverywhere: (id: string) => call<{ ok: true }>("POST", `/team/${enc(id)}/sign-out`),
       removeIdentity: async (id: string, identity: string) =>
         (await call<{ member: TeamMember }>("DELETE", `/team/${enc(id)}/identities/${enc(identity)}`)).member,
@@ -87,8 +89,8 @@ export function doormanClient(base: string, http: typeof fetch = (...a) => fetch
       /** Device side: poll every few seconds until "approved" (now signed in) or "expired". */
       status: (code: string) =>
         call<{ status: "pending" | "expired" | "approved"; principal?: SignedIn }>("GET", `/pair/${enc(code)}`),
-      /** Manager side. */
-      approve: async (code: string, input: { name: string; roles: string[] }) =>
+      /** The side of whoever pairs it. `replace: true` removes the device already using the name (yours, or any if you manage the team). */
+      approve: async (code: string, input: { name: string; roles: string[]; replace?: boolean }) =>
         (await call<{ member: TeamMember }>("POST", `/pair/${enc(code)}/approve`, input)).member,
     },
   };

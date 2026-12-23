@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.3.2 (2026-12-22)
+
+**Pairing has its own permission.** Pairing a device needed `doorman.team`, which also manages people. An app can now
+give `doorman.pair` to any role.
+
+- `doorman.pair` allows approving a pairing code, and nothing else on the team. As before, a device gets only roles
+  its pairer could grant. Seeing, renaming and removing devices still needs `doorman.team`.
+- `doorman.team` includes `doorman.pair`, so existing roles work as before. `me()` and `principal.permissions` now list
+  `doorman.pair` for anyone with `doorman.team`.
+- Someone without `doorman.team` can't give a device a role that includes `doorman.pair`.
+- Devices in the team list have `pairedBy`, the ID of whoever paired them. Removing a member can remove the devices
+  they paired too: `removeMember(actor, id, { devices: true })`, `DELETE /team/:id?devices=true` or
+  `client.team.remove(id, { devices: true })`. Without it those devices stay, as before: update your team screen to
+  offer it.
+- An approved device that never collects its session is gone when its code expires, and its approver can reuse the name
+  at once. It used to stay on the team, holding the name.
+- `replace: true` when approving removes the device that has the name, if you paired it or have `doorman.team`.
+- With managed roles, `doorman.pair` is in the catalog, and its holders can list the roles (`GET /roles`) to offer them.
+- New export: `PAIR_PERMISSION`. Table schema version 5 rewrites nothing (`docs/schema.md`).
+
 ## v0.3.1 (2026-12-21)
 
 People can change their own name, and names are now unique, so it's clear who did what. Table schema version 4 adds
