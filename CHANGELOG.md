@@ -1,5 +1,8 @@
 # Changelog
 
+Version numbers, while on 0.x and from v0.3.2 on: the middle number goes up for a breaking change, the last number for
+everything else, features included. v0.3.1 has breaking changes despite its number.
+
 ## v0.3.2 (2026-12-22)
 
 **Pairing has its own permission.** Pairing a device needed `doorman.team`, which also manages people. An app can now
