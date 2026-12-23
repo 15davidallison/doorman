@@ -96,7 +96,14 @@ export interface SignInContext {
 
 export interface DoormanOptions {
   store: Store;
+  /** The code provider. With `testCodes`, the one used only while real sign-in is on. */
   codes: CodeProvider;
+  /**
+   * For test stages that sometimes need real codes: the fixed-code provider, used instead of `codes` except until the
+   * time in the table's `SETTINGS`/`signin` item (`realSignInUntil`, see the README's "Timed real sign-in"). Needs
+   * `testSignIn: true` and a real provider in `codes`.
+   */
+  testCodes?: CodeProvider;
   /**
    * The consent notice next to the phone field. Required with a real code provider: before each text, doorman
    * records that the number's owner asked for it under this notice (see the README's "Consent records"), and code
@@ -105,7 +112,7 @@ export interface DoormanOptions {
   consent?: ConsentNotice;
   /**
    * Allows the fixed-code provider and test API keys. Off unless set to true: turn it on only for local development
-   * and stages nobody else can reach.
+   * and stages the public can't reach (with `testCodes`, whenever real sign-in is off).
    */
   testSignIn?: boolean;
   /**
@@ -196,6 +203,8 @@ const NAME_LOCK_S = 60;
 const PAIR_TTL_S = 600;
 const RENEW_EVERY_MS = 3600_000; // write a session's last use at most hourly
 const DAY_S = 86400;
+/** How long a read of the `realSignInUntil` setting is used before it's read again. */
+const SIGNIN_SETTING_MS = 10_000;
 const DEFAULT_SESSIONS: { person: SessionTimes; device: SessionTimes } = {
   person: { idleDays: 30, maxDays: 365 },
   device: { idleDays: 30 },
@@ -293,7 +302,7 @@ export const publicPrincipal = (p: Principal) => ({
 export type Doorman = ReturnType<typeof createDoorman>;
 
 export function createDoorman(opts: DoormanOptions) {
-  const { store, codes } = opts;
+  const { store, testCodes } = opts;
   const now = opts.now ?? Date.now;
   const sec = () => Math.floor(now() / 1000);
   const parsePhone = opts.phone ?? usPhone;
@@ -318,9 +327,15 @@ export function createDoorman(opts: DoormanOptions) {
     }
   }
 
-  if (codes.kind === "fixed" && !testSignIn) throw new Error("doorman: the fixed-code provider needs testSignIn: true");
+  if (opts.codes.kind === "fixed" && !testSignIn) throw new Error("doorman: the fixed-code provider needs testSignIn: true");
+  if (testCodes) {
+    if (!testSignIn) throw new Error("doorman: testCodes needs testSignIn: true");
+    if (testCodes.kind !== "fixed" || opts.codes.kind !== "real") {
+      throw new Error("doorman: testCodes must be a fixed-code provider, with a real one in codes");
+    }
+  }
   const consent = opts.consent === undefined ? undefined : checkConsent(opts.consent);
-  if (codes.kind === "real" && !consent) {
+  if (opts.codes.kind === "real" && !consent) {
     throw new Error("doorman: a real code provider needs consent: { version, notice, termsUrl }, what the sign-in screen shows");
   }
   // The notice's key holds a hash of its wording, so a wording change under an unchanged version can't make earlier
@@ -344,6 +359,23 @@ export function createDoorman(opts: DoormanOptions) {
       return p;
     }),
   );
+
+  // ---------- which codes ----------
+
+  let signInSetting: { readAt: number; realUntil: number } | undefined;
+  /**
+   * The provider in force now. With `testCodes`, the real one until the table's `realSignInUntil`: an end time, so it
+   * reverts by itself. The setting is read at most every SIGNIN_SETTING_MS; a failed read fails the sign-in call
+   * rather than falling back to the fixed code.
+   */
+  async function currentCodes(): Promise<CodeProvider> {
+    if (!testCodes) return opts.codes;
+    if (!signInSetting || now() - signInSetting.readAt >= SIGNIN_SETTING_MS) {
+      const until = (await store.get("SETTINGS", "signin"))?.realSignInUntil;
+      signInSetting = { readAt: now(), realUntil: typeof until === "number" ? until : 0 };
+    }
+    return now() < signInSetting.realUntil ? opts.codes : testCodes;
+  }
 
   // ---------- helpers ----------
 
@@ -638,6 +670,7 @@ export function createDoorman(opts: DoormanOptions) {
     ) {
       return { ok: false, error: "rate_limited" };
     }
+    const codes = await currentCodes();
     const day = `texts#${DAY_S}#${Math.floor(sec() / DAY_S)}`;
     const capped = () => {
       log("signin.text_cap", { max: textsPerDay });
@@ -708,6 +741,7 @@ export function createDoorman(opts: DoormanOptions) {
       return { ok: false, error: "rate_limited" };
     }
     if (typeof code !== "string" || !/^\d{4,10}$/.test(code.trim())) return { ok: false, error: "invalid_code" };
+    const codes = await currentCodes();
     if (!(await knownPhone(phone))) return { ok: false, error: "invalid_code" };
     let ok = false;
     try {

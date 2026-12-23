@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.3 (2026-12-22)
+
+**Timed real sign-in for test stages.** A stage that signs in with a fixed code can use real codes for a while, and
+goes back by itself.
+
+- New option `testCodes`: the fixed-code provider, given next to a real one in `codes`. It's used except until
+  `realSignInUntil` (epoch milliseconds) on the table's `SETTINGS`/`signin` item, which your deployment tooling writes.
+  A change applies within 10 seconds. See the README, "Timed real sign-in".
+- While real sign-in is on, the fixed code is refused, and texts are limited and recorded as consent as usual. Test API
+  keys keep working.
+- If the setting can't be read, sign-in fails instead of accepting the fixed code.
+- Without `testCodes` nothing changes. Table schema version 6 adds the item and rewrites nothing.
+
 ## v0.3.2 (2026-12-22)
 
 **Pairing has its own permission.** Pairing a device needed `doorman.team`, which also manages people. An app can now
