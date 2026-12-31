@@ -64,14 +64,14 @@
     }
   },
   "devDependencies": {
-    "@aws-sdk/client-dynamodb": "3.1189.0",
-    "@aws-sdk/lib-dynamodb": "3.1189.0",
-    "@biomejs/biome": "2.6.10",
+    "@aws-sdk/client-dynamodb": "3.1197.0",
+    "@aws-sdk/lib-dynamodb": "3.1197.0",
+    "@biomejs/biome": "2.6.12",
     "@types/node": "26.6.12",
     "@types/react": "19.3.4",
-    "hono": "4.13.19",
+    "hono": "5.0.6",
     "react": "19.3.1",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "publishConfig": {
     "access": "public"
